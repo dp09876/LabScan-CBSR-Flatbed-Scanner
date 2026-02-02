@@ -14,6 +14,8 @@ function App() {
 
         fetchText()
     },[])
+
+
     return (
         <div>{text}</div>
     )
