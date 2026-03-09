@@ -8,5 +8,3 @@ CORS(app)
 @app.route('/')
 def home():
     return "My name jeff"
-
-
