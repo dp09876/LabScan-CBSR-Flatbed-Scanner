@@ -22,7 +22,56 @@ function ApiText() {
 }
 // Main App Compotnent
 
+function ScanningPage({ plateRows, plateCols, plateFormat, onDone, onBack }: any) {
+    const [phase, setPhase] = useState('ready')
+    const [results, setResults] = useState<any[]>([])
+    const [progress, setProgress] = useState(0)
+    const [selectedWell, setSelectedWell] = useState<any>(null)
+    const rowLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'].slice(0, plateRows)
+    const totalWells = plateRows * plateCols
 
+    const startScan = () => {
+        setPhase('scanning')
+        setProgress(0)
+        setResults([])
+        setSelectedWell(null)
+
+        const initial = rowLabels.flatMap((row, rowIdx) =>
+            Array.from({ length: plateCols }, (_, colIdx) => ({
+                position: `${row}${colIdx + 1}`,
+                row: rowIdx, col: colIdx,
+                status: 'pending', barcode: null
+            }))
+        )
+        setResults(initial)
+
+        let wellIdx = 0
+        const tick = setInterval(() => {
+            if (wellIdx >= totalWells) {
+                clearInterval(tick)
+                setPhase('done')
+                return
+            }
+
+            setResults(prev => {
+                const updated = [...prev]
+                const rand = Math.random()
+                updated[wellIdx] = {
+                    ...updated[wellIdx],
+                    status: rand < 0.05 ? 'empty' : rand < 0.15 ? 'error' : 'success',
+                    barcode: rand < 0.15 ? null : `SMP-${String(wellIdx + 1).padStart(4, '0')}`,
+                    sampleName: rand < 0.15 ? null : `Sample ${wellIdx + 1}`,
+                    sampleType: ['Cell Line', 'Blood Serum', 'Tissue Extract', 'Compound'][wellIdx % 4],
+                }
+                return updated
+            })
+
+            wellIdx++
+            setProgress(Math.round((wellIdx / totalWells) * 100))
+        }, 60)
+    }
+
+}
 export default function App() {
     const [page, setPage] = useState('landing')
     const [projectName, setProjectName] = useState('')
@@ -30,11 +79,13 @@ export default function App() {
     const [plateFormat, setPlateFormat] = useState('')
     const [plateRows, setPlateRows] = useState(8)
     const [plateCols, setPlateCols] = useState(12)
+    const [scanResults, setScanResults] = useState<any[]>([])
+
 
     if (page === 'landing') {
         return (
-            <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', }}>
-                <div style={{ textAlign: 'center', color: 'white' }}>
+            <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', display: 'flex', alignItems: 'center', flexDirection: 'column' }}>
+                <div style={{ flex: 1, textAlign: 'center', color: 'white', justifyContent: 'center', alignItems: 'center' }}>
                     <h1 style={{ fontSize: "4rem", marginBottom: '2rem', color: '#000' }}>LabScan</h1>
                     <p style={{ color: '#000000', marginBottom: '3rem' }}>Flatbed Plate Scanner</p>
 
@@ -54,8 +105,16 @@ export default function App() {
                             Open Existing Project
                         </button>
 
+
+
                     </div>
                 </div>
+
+                <a
+                    href="https://biosample.ca/" target="_blank" rel="noreferrer"
+                    style={{ background: '#00e5b0', color: 'black', padding: '1rem 2rem', borderRadius: '8px', textDecoration: 'none', fontWeight: 'bold', cursor: 'pointer', marginBottom: '2rem' }}>
+                    Canadian BioSample Repository Information
+                </a>
             </div>
         )
     }
@@ -107,7 +166,13 @@ export default function App() {
 
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '2rem' }}>
                         <button
-                            onClick={() => setScannerName('Auto-Detected Scanner')}
+                            onClick={async () => {
+                                const resp = await fetch('http://127.0.0.1:5000/api/scanners')
+                                const data = await resp.json()
+                                if (data.scanners && data.scanners.length > 0) {
+                                    setScannerName(data.scanners[0])
+                                }
+                            }}
                             style={{ background: scannerName === 'Auto-Dectected Scanner' ? '#00e5b0' : '#161a21', color: scannerName === 'Auto-detected Scanner' ? '#000' : 'white', border: '1px solid #333', padding: '1.5rem', borderRadius: '8px', cursor: 'pointer', fontSize: '0.95rem', fontWeight: 'bold' }}
                         >
                             Auto-Detect
