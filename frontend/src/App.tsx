@@ -1,34 +1,14 @@
-import { useEffect, useState, type SetStateAction } from 'react'
-import './App.css'
-import axios from 'axios'
-
-// Seperate Component
-function ApiText() {
-    const [text, setText] = useState("")
-
-    useEffect(() => {
-        const fetchText = async () => {
-            const resp = await axios.get("http://127.0.0.1:5000")
-            setText(resp.data)
-        }
-
-        fetchText()
-    }, [])
-
-
-    return (
-        <div>{text}</div>
-    )
-}
+import { useState } from 'react'
 // Main App Compotnent
 
-function ScanningPage({ plateRows, plateCols, plateFormat, onDone, onBack }: any) {
+function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, onBack }: any) {
     const [phase, setPhase] = useState('ready')
     const [results, setResults] = useState<any[]>([])
     const [progress, setProgress] = useState(0)
     const [selectedWell, setSelectedWell] = useState<any>(null)
     const rowLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'].slice(0, plateRows)
     const totalWells = plateRows * plateCols
+
 
     const startScan = async () => {
         setPhase('scanning')
@@ -53,6 +33,7 @@ function ScanningPage({ plateRows, plateCols, plateFormat, onDone, onBack }: any
                 rows: plateRows,
                 cols: plateCols,
                 rowLabels: rowLabels,
+                scanner: scannerName,
             })
         })
 
@@ -221,6 +202,8 @@ export default function App() {
     const [plateRows, setPlateRows] = useState(8)
     const [plateCols, setPlateCols] = useState(12)
     const [scanResults, setScanResults] = useState([])
+    const [availableScanners, setAvailableScanners] = useState<string[]>([])
+    const [showScannerList, setShowScannerList] = useState(false)
 
 
 
@@ -300,7 +283,7 @@ export default function App() {
 
     if (page === 'scanner') {
         return (
-            <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <div style={{ background: '#ADD8E6', minWidth: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <div style={{ color: 'white', width: '100%', maxWidth: '480px', padding: '2rem' }}>
 
                     <h2 style={{ fontSize: '2rem', marginBottom: '0.5rem', color: 'black' }}>Connect Your Scanner</h2>
@@ -308,9 +291,12 @@ export default function App() {
 
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '2rem' }}>
                         <button
-                            onClick={async () => {
+                            onClick={async (e) => {
+                                e.preventDefault()
                                 const resp = await fetch('http://127.0.0.1:5000/api/scanners')
                                 const data = await resp.json()
+                                console.log('Scanners received:', data)
+                                console.log('Scanner name being set:', data.scanners[0])
                                 if (data.scanners && data.scanners.length > 0) {
                                     setScannerName(data.scanners[0])
                                 }
@@ -321,13 +307,39 @@ export default function App() {
                         </button>
 
                         <button
-                            onClick={() => setScannerName('Auto-Detected Scanner')}
-                            style={{ background: scannerName === 'Manually Selected Scanner' ? '#00e5b0' : '#161a21', color: scannerName === 'Manually Selected Scanner' ? '#000' : 'white', border: '1px solid #333', padding: '1.5rem', borderRadius: '8px', cursor: 'pointer', fontSize: '0.95rem', fontWeight: 'bold' }}
+                            onClick={async () => {
+                                const resp = await fetch('http://127.0.0.1:5000/api/scanners')
+                                const data = await resp.json()
+                                if (data.scanners && data.scanners.length > 0) {
+                                    setAvailableScanners(data.scanners)
+                                    setShowScannerList(true)
+                                }
+                            }}
+                            style={{ background: '#161a21', color: 'white', border: '1px solid #333', padding: '1.5rem', borderRadius: '8px', cursor: 'pointer', fontSize: '0.95rem', fontWeight: 'bold' }}
                         >
-                            Select Scanner
+                            📋 Select Scanner
                         </button>
                     </div>
-
+                    {showScannerList && (
+                        <div style={{ marginBottom: '1.5rem' }}>
+                            <label style={{ display: 'block', color: '#aaa', fontSize: '0.85rem', marginBottom: '0.5rem' }}>
+                                Choose a scanner
+                            </label>
+                            <select
+                                onChange={e => {
+                                    setScannerName(e.target.value)
+                                    setShowScannerList(false)
+                                }}
+                                defaultValue=""
+                                style={{ width: '100%', padding: '0.85rem', background: '#161a21', border: '1px solid #333', borderRadius: '8px', color: 'white', fontSize: '1rem', cursor: 'pointer' }}
+                            >
+                                <option value="" disabled>Select a scanner...</option>
+                                {availableScanners.map((s: string) => (
+                                    <option key={s} value={s}>{s}</option>
+                                ))}
+                            </select>
+                        </div>
+                    )}
                     {scannerName && (
                         <p style={{ color: '#2f3d7a', marginBottom: '2rem', fontSize: '1rem' }}>
                             {scannerName} connected
@@ -508,6 +520,7 @@ export default function App() {
             plateRows={plateRows}
             plateCols={plateCols}
             plateFormat={plateFormat}
+            scannerName={scannerName}
             onDone={(results: any) => { setScanResults(results); setPage('export') }}
             onBack={() => setPage('preview')}
         />
