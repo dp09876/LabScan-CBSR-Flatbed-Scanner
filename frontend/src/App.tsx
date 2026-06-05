@@ -1,4 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import {
+    login,
+    logout,
+    handleIncomingRedirect,
+    getDefaultSession,
+} from '@inrupt/solid-client-authn-browser'
+import {
+    saveFileInContainer,
+} from '@inrupt/solid-client'
 // Main App Compotnent
 
 function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, onBack }: any) {
@@ -6,8 +15,18 @@ function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, 
     const [results, setResults] = useState<any[]>([])
     const [progress, setProgress] = useState(0)
     const [selectedWell, setSelectedWell] = useState<any>(null)
+    const [selectedPlateId, setSelectedPlateId] = useState('Plate_1')
     const rowLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'].slice(0, plateRows)
     const totalWells = plateRows * plateCols
+    const plateIds = Array.from(new Set(results.map(r => r.plateId || 'Plate_1')))
+    const displayedResults = results.filter(r => (r.plateId || 'Plate_1') === selectedPlateId)
+
+    useEffect(() => {
+        if (plateIds.length > 0 && !plateIds.includes(selectedPlateId)) {
+            setSelectedPlateId(plateIds[0])
+            setSelectedWell(null)
+        }
+    }, [plateIds, selectedPlateId])
 
 
     const startScan = async () => {
@@ -15,9 +34,12 @@ function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, 
         setProgress(0)
         setResults([])
         setSelectedWell(null)
+        setSelectedPlateId('Plate_1')
 
         const initial = rowLabels.flatMap((row, rowIdx) =>
             Array.from({ length: plateCols }, (_, colIdx) => ({
+                plateId: 'Plate_1',
+                plateIndex: 0,
                 position: `${row}${colIdx + 1}`,
                 row: rowIdx, col: colIdx,
                 status: 'pending', barcode: null
@@ -109,6 +131,28 @@ function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, 
                             </div>
                         ) : (
                             <>
+                                {plateIds.length > 1 && (
+                                    <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.9rem', flexWrap: 'wrap' }}>
+                                        {plateIds.map(plateId => (
+                                            <button
+                                                key={plateId}
+                                                onClick={() => { setSelectedPlateId(plateId); setSelectedWell(null) }}
+                                                style={{
+                                                    background: selectedPlateId === plateId ? '#00e5b0' : '#0d1117',
+                                                    color: selectedPlateId === plateId ? '#000' : 'white',
+                                                    border: '1px solid #333',
+                                                    borderRadius: '6px',
+                                                    padding: '0.45rem 0.75rem',
+                                                    cursor: 'pointer',
+                                                    fontSize: '0.8rem',
+                                                    fontWeight: 'bold',
+                                                }}
+                                            >
+                                                {plateId.replace('_', ' ')}
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
                                 <div style={{ display: 'flex', marginLeft: '20px', marginBottom: '4px' }}>
                                     {Array.from({ length: plateCols }, (_, i) => (
                                         <div key={i} style={{ width: '26px', textAlign: 'center', fontSize: '0.6rem', color: '#555' }}>{i + 1}</div>
@@ -118,7 +162,7 @@ function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, 
                                     <div key={rowLabel} style={{ display: 'flex', alignItems: 'center', marginBottom: '4px' }}>
                                         <div style={{ width: '20px', fontSize: '0.6rem', color: '#555' }}>{rowLabel}</div>
                                         {Array.from({ length: plateCols }, (_, colIdx) => {
-                                            const well = results.find(r => r.row === rowIdx && r.col === colIdx)
+                                            const well = displayedResults.find(r => r.row === rowIdx && r.col === colIdx)
                                             const bg = !well || well.status === 'pending' ? '#222'
                                                 : well.status === 'success' ? '#00e5b030'
                                                     : well.status === 'error' ? '#ff4d6a30'
@@ -127,7 +171,7 @@ function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, 
                                                 : well.status === 'success' ? '#00e5b0'
                                                     : well.status === 'error' ? '#ff4d6a'
                                                         : '#555'
-                                            const isSelected = selectedWell?.position === `${rowLabel}${colIdx + 1}`
+                                            const isSelected = selectedWell?.position === `${rowLabel}${colIdx + 1}` && (selectedWell?.plateId || 'Plate_1') === selectedPlateId
                                             return (
                                                 <div key={colIdx}
                                                     onClick={() => well && well.status !== 'pending' && setSelectedWell(well)}
@@ -145,7 +189,7 @@ function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, onDone, 
                     {selectedWell && (
                         <div style={{ background: '#161a21', border: `1px solid ${selectedWell.status === 'error' ? '#ff4d6a' : '#00e5b0'}`, borderRadius: '8px', padding: '1.25rem' }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem' }}>
-                                <span style={{ fontSize: '1.4rem', fontWeight: 'bold' }}>{selectedWell.position}</span>
+                                <span style={{ fontSize: '1.4rem', fontWeight: 'bold' }}>{selectedWell.plateId || 'Plate_1'} {selectedWell.position}</span>
                                 <button onClick={() => setSelectedWell(null)} style={{ background: 'transparent', border: 'none', color: '#aaa', cursor: 'pointer', fontSize: '1rem' }}>✕</button>
                             </div>
                             {selectedWell.status === 'success' && (
@@ -199,12 +243,97 @@ export default function App() {
     const [projectName, setProjectName] = useState('')
     const [scannerName, setScannerName] = useState('')
     const [plateFormat, setPlateFormat] = useState('')
-    const [plateRows, setPlateRows] = useState(8)
-    const [plateCols, setPlateCols] = useState(12)
+    const [plateRows] = useState(8)
+    const [plateCols] = useState(12)
     const [scanResults, setScanResults] = useState([])
     const [availableScanners, setAvailableScanners] = useState<string[]>([])
     const [showScannerList, setShowScannerList] = useState(false)
+    const [solidWebId, setSolidWebId] = useState<string | null>(null)
+    const [solidIssuer, setSolidIssuer] = useState('https://solidcommunity.net')
+    const [solidContainerUrl, setSolidContainerUrl] = useState('')
+    const [solidUploadStatus, setSolidUploadStatus] = useState('')
+    const [solidUploadedFiles, setSolidUploadedFiles] = useState<any>(null)
+    const [plateUploadCount, setPlateUploadCount] = useState(() => {
+        const saved = localStorage.getItem('labscanPlateUploadCount')
+        return saved ? Number(saved) : 1
+    })
 
+    useEffect(() => {
+        async function completeSolidLogin() {
+            await handleIncomingRedirect({
+                restorePreviousSession: true,
+            })
+
+            const session = getDefaultSession()
+
+            if (session.info.isLoggedIn && session.info.webId) {
+                setSolidWebId(session.info.webId)
+            }
+        }
+
+        completeSolidLogin()
+    }, [])
+
+    const loginToSolid = async () => {
+        await login({
+            oidcIssuer: solidIssuer,
+            redirectUrl: window.location.href,
+            clientName: 'LabScan Flatbed Plate Scanner',
+        })
+    }
+
+    const logoutOfSolid = async () => {
+        await logout()
+        setSolidWebId(null)
+        setSolidUploadStatus('')
+        setSolidUploadedFiles(null)
+    }
+
+    const safeFilename = (name: string) => {
+        return (name || 'scan')
+            .trim()
+            .replace(/[^A-Za-z0-9_.-]+/g, '_')
+            .replace(/^_+|_+$/g, '') || 'scan'
+    }
+
+    const makeCsvContent = (results: any[]) => {
+        const headers = ['Plate', 'Well', 'Status', 'Barcode', 'Sample Name', 'Sample Type']
+
+        const rows = results.map((r: any) => [
+            r.plateId || 'Plate_1',
+            r.position || '',
+            r.status || '',
+            r.barcode || '',
+            r.sampleName || '',
+            r.sampleType || '',
+        ])
+
+        const escapeCsv = (value: any) => {
+            const text = String(value ?? '')
+            return `"${text.replace(/"/g, '""')}"`
+        }
+
+        return [headers, ...rows]
+            .map(row => row.map(escapeCsv).join(','))
+            .join('\n')
+    }
+
+    const makeJsonContent = (results: any[]) => {
+        const output = {
+            project: projectName || 'scan',
+            scanner: scannerName,
+            scanDate: new Date().toISOString(),
+            summary: {
+                total: results.length,
+                decoded: results.filter((r: any) => r.status === 'success').length,
+                errors: results.filter((r: any) => r.status === 'error').length,
+                empty: results.filter((r: any) => r.status === 'empty').length,
+            },
+            wells: results,
+        }
+
+        return JSON.stringify(output, null, 2)
+    }
 
 
     if (page === 'landing') {
@@ -283,7 +412,7 @@ export default function App() {
 
     if (page === 'scanner') {
         return (
-            <div style={{ background: '#ADD8E6', minWidth: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <div style={{ color: 'white', width: '100%', maxWidth: '480px', padding: '2rem' }}>
 
                     <h2 style={{ fontSize: '2rem', marginBottom: '0.5rem', color: 'black' }}>Connect Your Scanner</h2>
@@ -549,7 +678,11 @@ export default function App() {
             const resp = await fetch('http://127.0.0.1:5000/api/export/json', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ results: scanResults, projectName: projectName })
+                body: JSON.stringify({
+                    results: scanResults,
+                    projectName: projectName,
+                    scanner: scannerName
+                })
             })
             const data = await resp.json()
             const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
@@ -560,6 +693,114 @@ export default function App() {
             a.click()
         }
 
+        const uploadToSolid = async () => {
+            if (!solidWebId) {
+                setSolidUploadStatus('Please log in to Solid first.')
+                return
+            }
+
+            if (!solidContainerUrl.trim()) {
+                setSolidUploadStatus('Please enter a Solid Pod container URL first.')
+                return
+            }
+
+            if (solidContainerUrl.includes('/profile/card#me')) {
+                setSolidUploadStatus(
+                    'Do not use your WebID. Use a Pod folder URL like https://labscan-test.solidcommunity.net/public/labscan/'
+                )
+                return
+            }
+
+            try {
+                setSolidUploadStatus('Uploading scan results to Solid Pod...')
+                setSolidUploadedFiles(null)
+
+                const session = getDefaultSession()
+
+                if (!session.info.isLoggedIn) {
+                    setSolidUploadStatus('Solid session expired. Please log in again.')
+                    return
+                }
+
+                const containerUrl = solidContainerUrl.endsWith('/')
+                    ? solidContainerUrl
+                    : solidContainerUrl + '/'
+
+                const baseName = `${safeFilename(projectName || 'scan')}_Plate_${plateUploadCount}`
+
+                const csvFile = new File(
+                    [makeCsvContent(scanResults)],
+                    `${baseName}_results.csv`,
+                    { type: 'text/csv' }
+                )
+
+                const jsonFile = new File(
+                    [makeJsonContent(scanResults)],
+                    `${baseName}_results.json`,
+                    { type: 'application/json' }
+                )
+
+                const metadata = {
+                    project: projectName || 'scan',
+                    scanner: scannerName,
+                    createdAt: new Date().toISOString(),
+                    operatorWebId: solidWebId,
+                    system: 'LabScan Flatbed Plate Scanner',
+                    storageLayer: 'Solid Pod',
+                }
+
+                const metadataFile = new File(
+                    [JSON.stringify(metadata, null, 2)],
+                    `${baseName}_metadata.json`,
+                    { type: 'application/json' }
+                )
+
+                const savedCsv = await saveFileInContainer(
+                    containerUrl,
+                    csvFile,
+                    {
+                        slug: csvFile.name,
+                        contentType: 'text/csv',
+                        fetch: session.fetch,
+                    }
+                )
+
+                const savedJson = await saveFileInContainer(
+                    containerUrl,
+                    jsonFile,
+                    {
+                        slug: jsonFile.name,
+                        contentType: 'application/json',
+                        fetch: session.fetch,
+                    }
+                )
+
+                const savedMetadata = await saveFileInContainer(
+                    containerUrl,
+                    metadataFile,
+                    {
+                        slug: metadataFile.name,
+                        contentType: 'application/json',
+                        fetch: session.fetch,
+                    }
+                )
+
+                setSolidUploadedFiles({
+                    csv: savedCsv.internal_resourceInfo.sourceIri,
+                    json: savedJson.internal_resourceInfo.sourceIri,
+                    metadata: savedMetadata.internal_resourceInfo.sourceIri,
+                })
+
+                setSolidUploadStatus('Scan results uploaded to Solid Pod successfully.')
+                setPlateUploadCount(prev => {
+                    const next = prev + 1
+                    localStorage.setItem('labscanPlateUploadCount', String(next))
+                    return next
+                })
+            } catch (error: any) {
+                setSolidUploadStatus(error.message || 'Could not upload to Solid Pod.')
+            }
+        }
         return (
             <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', padding: '3rem 2rem' }}>
                 <div style={{ color: 'white', width: '100%', maxWidth: '800px', margin: '0 auto' }}>
@@ -603,17 +844,214 @@ export default function App() {
                             <div style={{ fontSize: '0.8rem', color: '#aaa' }}>Structured data for lab systems</div>
                         </button>
                     </div>
+                    {/* Solid Pod upload */}
+                    <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '1.25rem', marginBottom: '2rem' }}>
+                        <h3 style={{ color: 'white', marginBottom: '0.5rem' }}>
+                            Save to Solid Pod
+                        </h3>
 
+                        <p style={{ color: '#aaa', fontSize: '0.85rem', marginBottom: '1rem' }}>
+                            Upload the CSV, JSON, and metadata files to a user-controlled Solid Pod container.
+                        </p>
+
+                        <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
+                            Solid Container URL
+                        </label>
+
+                        <input
+                            type="text"
+                            placeholder="https://yourpod.example/scanner-project/"
+                            value={solidContainerUrl}
+                            onChange={e => setSolidContainerUrl(e.target.value)}
+                            style={{
+                                width: '100%',
+                                padding: '0.85rem',
+                                background: '#ffffff',
+                                border: '1px solid #333',
+                                borderRadius: '8px',
+                                color: 'black',
+                                fontSize: '1rem',
+                                marginBottom: '1rem',
+                                boxSizing: 'border-box'
+                            }}
+                        />
+
+                        <button
+                            onClick={uploadToSolid}
+                            style={{
+                                background: '#00e5b0',
+                                color: '#000',
+                                border: 'none',
+                                padding: '0.85rem 1.5rem',
+                                borderRadius: '8px',
+                                cursor: 'pointer',
+                                fontWeight: 'bold',
+                                marginBottom: '1rem'
+                            }}
+                        >
+                            Upload to Solid Pod
+                        </button>
+
+                        {solidUploadStatus && (
+                            <p style={{ color: solidUploadStatus.includes('successfully') ? '#00e5b0' : '#ff4d6a', fontSize: '0.85rem' }}>
+                                {solidUploadStatus}
+                            </p>
+                        )}
+
+                        {solidUploadedFiles && (
+                            <div style={{ marginTop: '1rem', fontSize: '0.8rem', color: '#aaa' }}>
+                                <div>
+                                    CSV: <a href={solidUploadedFiles.csv} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.csv}</a>
+                                </div>
+                                <div>
+                                    JSON: <a href={solidUploadedFiles.json} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.json}</a>
+                                </div>
+                                <div>
+                                    Metadata: <a href={solidUploadedFiles.metadata} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.metadata}</a>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                    {/* Solid Pod upload */}
+                    <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '1.25rem', marginBottom: '2rem' }}>
+                        <h3 style={{ color: 'white', marginBottom: '0.5rem' }}>
+                            Save to Solid Pod
+                        </h3>
+
+                        <p style={{ color: '#aaa', fontSize: '0.85rem', marginBottom: '1rem' }}>
+                            Log in to Solid, then upload the CSV, JSON, and metadata files to a Pod folder.
+                        </p>
+
+                        <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
+                            Solid Identity Provider
+                        </label>
+
+                        <input
+                            type="text"
+                            value={solidIssuer}
+                            onChange={e => setSolidIssuer(e.target.value)}
+                            placeholder="https://solidcommunity.net"
+                            style={{
+                                width: '100%',
+                                padding: '0.85rem',
+                                background: '#ffffff',
+                                border: '1px solid #333',
+                                borderRadius: '8px',
+                                color: 'black',
+                                fontSize: '1rem',
+                                marginBottom: '1rem',
+                                boxSizing: 'border-box'
+                            }}
+                        />
+
+                        {solidWebId ? (
+                            <div style={{ marginBottom: '1rem' }}>
+                                <p style={{ color: '#00e5b0', fontSize: '0.85rem' }}>
+                                    Logged in as: {solidWebId}
+                                </p>
+
+                                <button
+                                    onClick={logoutOfSolid}
+                                    style={{
+                                        background: 'transparent',
+                                        color: '#aaa',
+                                        border: '1px solid #333',
+                                        padding: '0.65rem 1rem',
+                                        borderRadius: '8px',
+                                        cursor: 'pointer',
+                                        marginBottom: '1rem'
+                                    }}
+                                >
+                                    Log out of Solid
+                                </button>
+                            </div>
+                        ) : (
+                            <button
+                                onClick={loginToSolid}
+                                style={{
+                                    background: '#00e5b0',
+                                    color: '#000',
+                                    border: 'none',
+                                    padding: '0.85rem 1.5rem',
+                                    borderRadius: '8px',
+                                    cursor: 'pointer',
+                                    fontWeight: 'bold',
+                                    marginBottom: '1rem'
+                                }}
+                            >
+                                Log in to Solid
+                            </button>
+                        )}
+
+                        <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
+                            Solid Container URL
+                        </label>
+
+                        <input
+                            type="text"
+                            placeholder="https://labscan-test.solidcommunity.net/public/labscan/"
+                            value={solidContainerUrl}
+                            onChange={e => setSolidContainerUrl(e.target.value)}
+                            style={{
+                                width: '100%',
+                                padding: '0.85rem',
+                                background: '#ffffff',
+                                border: '1px solid #333',
+                                borderRadius: '8px',
+                                color: 'black',
+                                fontSize: '1rem',
+                                marginBottom: '1rem',
+                                boxSizing: 'border-box'
+                            }}
+                        />
+
+                        <button
+                            onClick={uploadToSolid}
+                            disabled={!solidWebId}
+                            style={{
+                                background: solidWebId ? '#00e5b0' : '#333',
+                                color: solidWebId ? '#000' : '#666',
+                                border: 'none',
+                                padding: '0.85rem 1.5rem',
+                                borderRadius: '8px',
+                                cursor: solidWebId ? 'pointer' : 'not-allowed',
+                                fontWeight: 'bold',
+                                marginBottom: '1rem'
+                            }}
+                        >
+                            Upload to Solid Pod
+                        </button>
+
+                        {solidUploadStatus && (
+                            <p style={{ color: solidUploadStatus.includes('successfully') ? '#00e5b0' : '#ff4d6a', fontSize: '0.85rem' }}>
+                                {solidUploadStatus}
+                            </p>
+                        )}
+
+                        {solidUploadedFiles && (
+                            <div style={{ marginTop: '1rem', fontSize: '0.8rem', color: '#aaa' }}>
+                                <div>
+                                    CSV: <a href={solidUploadedFiles.csv} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.csv}</a>
+                                </div>
+                                <div>
+                                    JSON: <a href={solidUploadedFiles.json} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.json}</a>
+                                </div>
+                                <div>
+                                    Metadata: <a href={solidUploadedFiles.metadata} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.metadata}</a>
+                                </div>
+                            </div>
+                        )}
+                    </div>
                     {/* Data table */}
                     <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', overflow: 'hidden', marginBottom: '2rem' }}>
                         <div style={{ padding: '1rem 1.25rem', borderBottom: '1px solid #333', fontSize: '0.8rem', color: '#aaa' }}>
                             DATA PREVIEW — {successResults.length} decoded wells
                         </div>
-                        <div style={{ overflowX: 'auto' }}>
+                        <div style={{ overflowX: 'auto', overflowY: 'auto', maxHeight: '400px' }}>
                             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
                                 <thead>
                                     <tr>
-                                        {['Well', 'Status', 'Barcode', 'Sample Name', 'Sample Type'].map(col => (
+                                        {['Plate', 'Well', 'Status', 'Barcode', 'Sample Name', 'Sample Type'].map(col => (
                                             <th key={col} style={{ textAlign: 'left', padding: '0.75rem 1rem', color: '#555', fontWeight: 'normal', fontSize: '0.75rem', borderBottom: '1px solid #222' }}>
                                                 {col}
                                             </th>
@@ -621,8 +1059,9 @@ export default function App() {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {scanResults.slice(0, 20).map((well: any, i: number) => (
-                                        <tr key={well.position} style={{ background: i % 2 === 0 ? 'transparent' : '#0d1117' }}>
+                                    {scanResults.map((well: any, i: number) => (
+                                        <tr key={`${well.plateId || 'Plate_1'}-${well.position}`} style={{ background: i % 2 === 0 ? 'transparent' : '#0d1117' }}>
+                                            <td style={{ padding: '0.6rem 1rem', color: 'white', fontWeight: 'bold' }}>{well.plateId || 'Plate_1'}</td>
                                             <td style={{ padding: '0.6rem 1rem', color: 'white', fontWeight: 'bold' }}>{well.position}</td>
                                             <td style={{ padding: '0.6rem 1rem' }}>
                                                 <span style={{
@@ -640,11 +1079,6 @@ export default function App() {
                                     ))}
                                 </tbody>
                             </table>
-                            {scanResults.length > 20 && (
-                                <div style={{ textAlign: 'center', padding: '0.75rem', color: '#555', fontSize: '0.8rem' }}>
-                                    … and {scanResults.length - 20} more wells in the downloaded file
-                                </div>
-                            )}
                         </div>
                     </div>
 
@@ -665,4 +1099,3 @@ export default function App() {
     }
     return <div style={{ color: 'white', padding: '2rem' }}>Page: {page} — coming soon</div>
 }
-
