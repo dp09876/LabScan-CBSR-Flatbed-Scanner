@@ -253,6 +253,7 @@ export default function App() {
     const [solidContainerUrl, setSolidContainerUrl] = useState('')
     const [solidUploadStatus, setSolidUploadStatus] = useState('')
     const [solidUploadedFiles, setSolidUploadedFiles] = useState<any>(null)
+    const [exportFileName, setExportFileName] = useState('')
     const [plateUploadCount, setPlateUploadCount] = useState(() => {
         const saved = localStorage.getItem('labscanPlateUploadCount')
         return saved ? Number(saved) : 1
@@ -296,8 +297,46 @@ export default function App() {
             .replace(/^_+|_+$/g, '') || 'scan'
     }
 
-    const makeCsvContent = (results: any[]) => {
-        const headers = ['Plate', 'Well', 'Status', 'Barcode', 'Sample Name', 'Sample Type']
+    const getDefaultExportFileName = () => {
+        return `${safeFilename(projectName || 'scan')}_Plate_${plateUploadCount}`
+    }
+
+    const exportBaseFromInput = (name: string) => {
+        return safeFilename((name || getDefaultExportFileName()).replace(/\.(csv|json)$/i, ''))
+    }
+
+    useEffect(() => {
+        if (page === 'export' && !exportFileName.trim()) {
+            setExportFileName(getDefaultExportFileName())
+        }
+    }, [page, projectName, plateUploadCount, exportFileName])
+
+    const getLocalTimestampInfo = () => {
+        const date = new Date()
+        const pad = (value: number, length = 2) => String(value).padStart(length, '0')
+        const offsetMinutes = -date.getTimezoneOffset()
+        const offsetSign = offsetMinutes >= 0 ? '+' : '-'
+        const absoluteOffset = Math.abs(offsetMinutes)
+        const offset = `${offsetSign}${pad(Math.floor(absoluteOffset / 60))}:${pad(absoluteOffset % 60)}`
+        const createdAt = [
+            date.getFullYear(),
+            pad(date.getMonth() + 1),
+            pad(date.getDate()),
+        ].join('-') + `T${[
+            pad(date.getHours()),
+            pad(date.getMinutes()),
+            pad(date.getSeconds()),
+        ].join(':')}.${pad(date.getMilliseconds(), 3)}${offset}`
+
+        return {
+            createdAt,
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local time',
+            timeZoneOffset: offset,
+        }
+    }
+
+    const makeCsvContent = (results: any[], timestamp = getLocalTimestampInfo()) => {
+        const headers = ['Plate', 'Well', 'Status', 'Barcode', 'Sample Name', 'Sample Type', 'Created At', 'Time Zone', 'UTC Offset']
 
         const rows = results.map((r: any) => [
             r.plateId || 'Plate_1',
@@ -306,6 +345,9 @@ export default function App() {
             r.barcode || '',
             r.sampleName || '',
             r.sampleType || '',
+            timestamp.createdAt,
+            timestamp.timeZone,
+            timestamp.timeZoneOffset,
         ])
 
         const escapeCsv = (value: any) => {
@@ -318,11 +360,13 @@ export default function App() {
             .join('\n')
     }
 
-    const makeJsonContent = (results: any[]) => {
+    const makeJsonContent = (results: any[], timestamp = getLocalTimestampInfo()) => {
         const output = {
             project: projectName || 'scan',
             scanner: scannerName,
-            scanDate: new Date().toISOString(),
+            scanDate: timestamp.createdAt,
+            timeZone: timestamp.timeZone,
+            timeZoneOffset: timestamp.timeZoneOffset,
             summary: {
                 total: results.length,
                 decoded: results.filter((r: any) => r.status === 'success').length,
@@ -335,11 +379,13 @@ export default function App() {
         return JSON.stringify(output, null, 2)
     }
 
+    const solidProviderSignupUrl = 'https://solidproject.org/get_a_pod'
+
 
     if (page === 'landing') {
         return (
-            <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', display: 'flex', alignItems: 'center', flexDirection: 'column' }}>
-                <div style={{ flex: 1, textAlign: 'center', color: 'white', justifyContent: 'center', alignItems: 'center' }}>
+            <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vh', display: 'flex', alignItems: 'center', flexDirection: 'column', padding: '2rem', boxSizing: 'border-box' }}>
+                <div style={{ flex: 1, textAlign: 'center', color: 'white', display: 'flex', justifyContent: 'center', alignItems: 'center', flexDirection: 'column', width: '100%', maxWidth: '820px' }}>
                     <h1 style={{ fontSize: "4rem", marginBottom: '2rem', color: '#000' }}>LabScan</h1>
                     <p style={{ color: '#000000', marginBottom: '3rem' }}>Flatbed Plate Scanner</p>
 
@@ -361,6 +407,83 @@ export default function App() {
 
 
 
+                    </div>
+
+                    <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '0.9rem', margin: '1.5rem auto 0', textAlign: 'left', maxWidth: '520px', width: '100%' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem', flexWrap: 'wrap' }}>
+                            <div>
+                                <h2 style={{ color: 'white', fontSize: '1rem', margin: '0 0 0.2rem' }}>Solid Pod</h2>
+                                <p style={{ color: '#aaa', fontSize: '0.78rem', margin: 0 }}>
+                                    Optional login for saving scan exports to a Pod.
+                                </p>
+                            </div>
+
+                            <a
+                                href={solidProviderSignupUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: '#00e5b0', fontSize: '0.78rem', textDecoration: 'none', fontWeight: 'bold' }}
+                            >
+                                Create a Pod
+                            </a>
+                        </div>
+
+                        <input
+                            type="text"
+                            value={solidIssuer}
+                            onChange={e => setSolidIssuer(e.target.value)}
+                            placeholder="https://solidcommunity.net"
+                            aria-label="Solid Identity Provider"
+                            style={{
+                                width: '100%',
+                                padding: '0.65rem',
+                                background: '#ffffff',
+                                border: '1px solid #333',
+                                borderRadius: '8px',
+                                color: 'black',
+                                fontSize: '0.9rem',
+                                marginBottom: '0.75rem',
+                                boxSizing: 'border-box'
+                            }}
+                        />
+
+                        {solidWebId ? (
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+                                <p style={{ color: '#00e5b0', fontSize: '0.78rem', margin: 0 }}>
+                                    Logged in as: {solidWebId}
+                                </p>
+                                <button
+                                    onClick={logoutOfSolid}
+                                    style={{
+                                        background: 'transparent',
+                                        color: '#aaa',
+                                        border: '1px solid #333',
+                                        padding: '0.45rem 0.75rem',
+                                        borderRadius: '8px',
+                                        cursor: 'pointer',
+                                        fontSize: '0.78rem'
+                                    }}
+                                >
+                                    Log out
+                                </button>
+                            </div>
+                        ) : (
+                            <button
+                                onClick={loginToSolid}
+                                style={{
+                                    background: '#00e5b0',
+                                    color: '#000',
+                                    border: 'none',
+                                    padding: '0.65rem 1rem',
+                                    borderRadius: '8px',
+                                    cursor: 'pointer',
+                                    fontWeight: 'bold',
+                                    fontSize: '0.85rem'
+                                }}
+                            >
+                                Log in to Solid
+                            </button>
+                        )}
                     </div>
                 </div>
 
@@ -658,39 +781,26 @@ export default function App() {
     if (page === 'export') {
         const successResults = scanResults.filter((r: any) => r.status === 'success')
         const errorResults = scanResults.filter((r: any) => r.status === 'error')
+        const exportBaseName = exportBaseFromInput(exportFileName)
 
         const downloadCSV = async () => {
-            const resp = await fetch('http://127.0.0.1:5000/api/export/csv', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ results: scanResults, projectName: projectName })
-            })
-            const data = await resp.json()
-            const blob = new Blob([data.content], { type: 'text/csv' })
+            const blob = new Blob([makeCsvContent(scanResults)], { type: 'text/csv' })
             const url = URL.createObjectURL(blob)
             const a = document.createElement('a')
             a.href = url
-            a.download = data.filename
+            a.download = `${exportBaseName}.csv`
             a.click()
+            URL.revokeObjectURL(url)
         }
 
         const downloadJSON = async () => {
-            const resp = await fetch('http://127.0.0.1:5000/api/export/json', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    results: scanResults,
-                    projectName: projectName,
-                    scanner: scannerName
-                })
-            })
-            const data = await resp.json()
-            const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+            const blob = new Blob([makeJsonContent(scanResults)], { type: 'application/json' })
             const url = URL.createObjectURL(blob)
             const a = document.createElement('a')
             a.href = url
-            a.download = `${projectName || 'scan'}_results.json`
+            a.download = `${exportBaseName}.json`
             a.click()
+            URL.revokeObjectURL(url)
         }
 
         const uploadToSolid = async () => {
@@ -726,24 +836,29 @@ export default function App() {
                     ? solidContainerUrl
                     : solidContainerUrl + '/'
 
-                const baseName = `${safeFilename(projectName || 'scan')}_Plate_${plateUploadCount}`
+                const baseName = exportBaseName
+
+                const timestamp = getLocalTimestampInfo()
 
                 const csvFile = new File(
-                    [makeCsvContent(scanResults)],
-                    `${baseName}_results.csv`,
+                    [makeCsvContent(scanResults, timestamp)],
+                    `${baseName}.csv`,
                     { type: 'text/csv' }
                 )
 
                 const jsonFile = new File(
-                    [makeJsonContent(scanResults)],
-                    `${baseName}_results.json`,
+                    [makeJsonContent(scanResults, timestamp)],
+                    `${baseName}.json`,
                     { type: 'application/json' }
                 )
 
                 const metadata = {
                     project: projectName || 'scan',
                     scanner: scannerName,
-                    createdAt: new Date().toISOString(),
+                    fileBaseName: baseName,
+                    createdAt: timestamp.createdAt,
+                    timeZone: timestamp.timeZone,
+                    timeZoneOffset: timestamp.timeZoneOffset,
                     operatorWebId: solidWebId,
                     system: 'LabScan Flatbed Plate Scanner',
                     storageLayer: 'Solid Pod',
@@ -808,6 +923,31 @@ export default function App() {
                     <h2 style={{ fontSize: '2rem', marginBottom: '0.25rem', color: 'black' }}>Export Results</h2>
                     <p style={{ color: '#2f3d7a', marginBottom: '2rem' }}>{projectName} · {plateFormat} · {new Date().toLocaleDateString()}</p>
 
+                    <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '1.25rem', marginBottom: '2rem' }}>
+                        <label style={{ display: 'block', color: 'white', fontWeight: 'bold', marginBottom: '0.35rem' }}>
+                            Export file name
+                        </label>
+                        <p style={{ color: '#aaa', fontSize: '0.85rem', margin: '0 0 0.75rem' }}>
+                            This name is used for CSV, JSON, and Solid uploads. Do not include the file extension.
+                        </p>
+                        <input
+                            type="text"
+                            value={exportFileName}
+                            onChange={e => setExportFileName(e.target.value)}
+                            placeholder={getDefaultExportFileName()}
+                            style={{
+                                width: '100%',
+                                padding: '0.85rem',
+                                background: '#ffffff',
+                                border: '1px solid #333',
+                                borderRadius: '8px',
+                                color: 'black',
+                                fontSize: '1rem',
+                                boxSizing: 'border-box'
+                            }}
+                        />
+                    </div>
+
                     {/* Summary */}
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '1rem', marginBottom: '2rem' }}>
                         {[
@@ -851,136 +991,19 @@ export default function App() {
                         </h3>
 
                         <p style={{ color: '#aaa', fontSize: '0.85rem', marginBottom: '1rem' }}>
-                            Upload the CSV, JSON, and metadata files to a user-controlled Solid Pod container.
+                            Upload the CSV, JSON, and metadata files to a folder in the signed-in user's Pod.
                         </p>
-
-                        <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
-                            Solid Container URL
-                        </label>
-
-                        <input
-                            type="text"
-                            placeholder="https://yourpod.example/scanner-project/"
-                            value={solidContainerUrl}
-                            onChange={e => setSolidContainerUrl(e.target.value)}
-                            style={{
-                                width: '100%',
-                                padding: '0.85rem',
-                                background: '#ffffff',
-                                border: '1px solid #333',
-                                borderRadius: '8px',
-                                color: 'black',
-                                fontSize: '1rem',
-                                marginBottom: '1rem',
-                                boxSizing: 'border-box'
-                            }}
-                        />
-
-                        <button
-                            onClick={uploadToSolid}
-                            style={{
-                                background: '#00e5b0',
-                                color: '#000',
-                                border: 'none',
-                                padding: '0.85rem 1.5rem',
-                                borderRadius: '8px',
-                                cursor: 'pointer',
-                                fontWeight: 'bold',
-                                marginBottom: '1rem'
-                            }}
-                        >
-                            Upload to Solid Pod
-                        </button>
-
-                        {solidUploadStatus && (
-                            <p style={{ color: solidUploadStatus.includes('successfully') ? '#00e5b0' : '#ff4d6a', fontSize: '0.85rem' }}>
-                                {solidUploadStatus}
-                            </p>
-                        )}
-
-                        {solidUploadedFiles && (
-                            <div style={{ marginTop: '1rem', fontSize: '0.8rem', color: '#aaa' }}>
-                                <div>
-                                    CSV: <a href={solidUploadedFiles.csv} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.csv}</a>
-                                </div>
-                                <div>
-                                    JSON: <a href={solidUploadedFiles.json} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.json}</a>
-                                </div>
-                                <div>
-                                    Metadata: <a href={solidUploadedFiles.metadata} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.metadata}</a>
-                                </div>
-                            </div>
-                        )}
-                    </div>
-                    {/* Solid Pod upload */}
-                    <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '1.25rem', marginBottom: '2rem' }}>
-                        <h3 style={{ color: 'white', marginBottom: '0.5rem' }}>
-                            Save to Solid Pod
-                        </h3>
-
-                        <p style={{ color: '#aaa', fontSize: '0.85rem', marginBottom: '1rem' }}>
-                            Log in to Solid, then upload the CSV, JSON, and metadata files to a Pod folder.
-                        </p>
-
-                        <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
-                            Solid Identity Provider
-                        </label>
-
-                        <input
-                            type="text"
-                            value={solidIssuer}
-                            onChange={e => setSolidIssuer(e.target.value)}
-                            placeholder="https://solidcommunity.net"
-                            style={{
-                                width: '100%',
-                                padding: '0.85rem',
-                                background: '#ffffff',
-                                border: '1px solid #333',
-                                borderRadius: '8px',
-                                color: 'black',
-                                fontSize: '1rem',
-                                marginBottom: '1rem',
-                                boxSizing: 'border-box'
-                            }}
-                        />
 
                         {solidWebId ? (
                             <div style={{ marginBottom: '1rem' }}>
                                 <p style={{ color: '#00e5b0', fontSize: '0.85rem' }}>
                                     Logged in as: {solidWebId}
                                 </p>
-
-                                <button
-                                    onClick={logoutOfSolid}
-                                    style={{
-                                        background: 'transparent',
-                                        color: '#aaa',
-                                        border: '1px solid #333',
-                                        padding: '0.65rem 1rem',
-                                        borderRadius: '8px',
-                                        cursor: 'pointer',
-                                        marginBottom: '1rem'
-                                    }}
-                                >
-                                    Log out of Solid
-                                </button>
                             </div>
                         ) : (
-                            <button
-                                onClick={loginToSolid}
-                                style={{
-                                    background: '#00e5b0',
-                                    color: '#000',
-                                    border: 'none',
-                                    padding: '0.85rem 1.5rem',
-                                    borderRadius: '8px',
-                                    cursor: 'pointer',
-                                    fontWeight: 'bold',
-                                    marginBottom: '1rem'
-                                }}
-                            >
-                                Log in to Solid
-                            </button>
+                            <p style={{ color: '#ff4d6a', fontSize: '0.85rem', marginBottom: '1rem' }}>
+                                Go back to the front page to create a Solid Pod or log in before uploading.
+                            </p>
                         )}
 
                         <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
