@@ -3,60 +3,229 @@ import random
 import threading
 import os
 import tempfile
-import json
 import csv
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import StringIO
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
-import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
-app = Flask(__name__)
+
+def get_frontend_dist_dir():
+    if getattr(sys, 'frozen', False):
+        executable_dir = Path(sys.executable).resolve().parent
+        candidates = [
+            Path(getattr(sys, '_MEIPASS', executable_dir)) / 'frontend' / 'dist',
+            executable_dir / '_internal' / 'frontend' / 'dist',
+            executable_dir / 'frontend' / 'dist',
+        ]
+    else:
+        candidates = [Path(__file__).resolve().parents[1] / 'frontend' / 'dist']
+
+    for candidate in candidates:
+        if (candidate / 'index.html').exists():
+            return candidate
+
+    return candidates[0]
+
+
+FRONTEND_DIST_DIR = get_frontend_dist_dir()
+
+app = Flask(__name__, static_folder=None)
 CORS(app)
 
 
 @app.route('/')
 def home():
-    return "My name jeff"
+    if (FRONTEND_DIST_DIR / 'index.html').exists():
+        return send_from_directory(FRONTEND_DIST_DIR, 'index.html')
+    return jsonify({"app": "LabScan", "status": "running"})
 
 
 @app.route('/api/scanners')
 def get_scanners():
     scanners = []
+    connected_device_names = get_connected_imaging_device_names()
 
-    # Try TWAIN first
+    # Try WIA first because it can verify that the device is reachable now.
+    # Windows can remember old devices, so every WIA entry is connected before
+    # it is shown to the user.
+    try:
+        wia_scanners = get_connected_wia_scanners(connected_device_names)
+        scanners.extend(sort_scanners_for_autodetect(wia_scanners))
+    except Exception as exc:
+        wia_scanners = []
+        print(f'[DEBUG] WIA scanner discovery failed: {exc}')
+
+    # Try TWAIN after WIA. TWAIN source lists often include installed drivers
+    # for scanners that are not plugged in, so use PnP state to filter them
+    # whenever Windows exposes enough information to do so.
     try:
         import twain
         sm = twain.SourceManager(0)
         twain_scanners = sm.GetSourceList()
         sm.destroy()
         if twain_scanners:
-            scanners.extend(f'TWAIN: {name}' for name in twain_scanners)
-    except Exception:
-        pass
+            twain_connected_names = connected_device_names or [
+                scanner_display_name(scanner) for scanner in wia_scanners
+            ]
+            scanners.extend(
+                f'TWAIN: {name}'
+                for name in twain_scanners
+                if is_twain_source_connected(name, twain_connected_names)
+            )
+    except Exception as exc:
+        print(f'[DEBUG] TWAIN scanner discovery failed: {exc}')
 
-    # Try WIA
+    scanners = dedupe_scanners(scanners)
+
+    if not scanners:
+        scanners = ['Demo Scanner - No physical scanner detected']
+
+    return jsonify({'scanners': scanners})
+
+
+def normalize_device_name(name):
+    return re.sub(r'[^a-z0-9]+', '', str(name or '').lower())
+
+
+def device_names_match(source_name, connected_name):
+    source = normalize_device_name(source_name)
+    connected = normalize_device_name(connected_name)
+    if not source or not connected:
+        return False
+    return source in connected or connected in source
+
+
+def get_device_property(device_info, property_name):
+    try:
+        return str(device_info.Properties(property_name).Value or '')
+    except Exception:
+        return ''
+
+
+def scanner_display_name(scanner):
+    _driver, separator, name = str(scanner or '').partition(': ')
+    return name if separator else str(scanner or '')
+
+
+def scanner_autodetect_rank(scanner):
+    name = scanner_display_name(scanner).lower()
+    dedicated_flatbed_terms = ('canoscan', 'lide', 'perfection', 'flatbed')
+    multifunction_terms = (
+        'series', 'printer', 'mfp', 'officejet', 'deskjet', 'pixma'
+    )
+
+    if any(term in name for term in dedicated_flatbed_terms):
+        device_type_rank = 0
+    elif any(term in name for term in multifunction_terms):
+        device_type_rank = 2
+    else:
+        device_type_rank = 1
+
+    return (device_type_rank, name)
+
+
+def sort_scanners_for_autodetect(scanners):
+    return sorted(scanners, key=scanner_autodetect_rank)
+
+
+def get_connected_imaging_device_names():
+    names = []
+
     try:
         import win32com.client
         import pythoncom
+
         pythoncom.CoInitialize()
+        try:
+            wmi = win32com.client.GetObject('winmgmts:')
+            query = (
+                "SELECT Name, Caption, Description, ConfigManagerErrorCode, "
+                "PNPClass, Status FROM Win32_PnPEntity "
+                "WHERE PNPClass = 'Image' OR PNPClass = 'Camera'"
+            )
+            for device in wmi.ExecQuery(query):
+                error_code = getattr(device, 'ConfigManagerErrorCode', None)
+                status = str(getattr(device, 'Status', '') or '').upper()
+                if error_code not in (None, 0) and status != 'OK':
+                    continue
+                for attr in ('Name', 'Caption', 'Description'):
+                    value = str(getattr(device, attr, '') or '').strip()
+                    if value:
+                        names.append(value)
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception as exc:
+        print(f'[DEBUG] PnP scanner discovery failed: {exc}')
+
+    return names
+
+
+def get_connected_wia_scanners(connected_device_names=None):
+    scanners = []
+    connected_device_names = connected_device_names or []
+
+    import win32com.client
+    import pythoncom
+
+    pythoncom.CoInitialize()
+    try:
         wia = win32com.client.Dispatch('WIA.DeviceManager')
-        for device in wia.DeviceInfos:
-            if device.Type == 1:
-                scanners.append(f"WIA: {device.Properties('Name').Value}")
+        for device_info in wia.DeviceInfos:
+            if device_info.Type != 1:
+                continue
+
+            name = get_device_property(device_info, 'Name')
+            if connected_device_names and not any(
+                    device_names_match(name, connected)
+                    for connected in connected_device_names):
+                print(f'[DEBUG] Skipping disconnected WIA scanner: {name}')
+                continue
+
+            try:
+                device = device_info.Connect()
+                if device.Items.Count < 1:
+                    raise Exception('scanner has no scan items')
+            except Exception as exc:
+                print(
+                    f'[DEBUG] Skipping unavailable WIA scanner {name}: {exc}')
+                continue
+
+            scanners.append(f'WIA: {name}')
+    finally:
         pythoncom.CoUninitialize()
-    except Exception:
-        pass
 
-    if not scanners:
-        scanners = ['Demo Scanner — No physical scanner detected']
+    return scanners
 
-    return jsonify({'scanners': scanners})
+
+def is_twain_source_connected(source_name, connected_device_names):
+    if not connected_device_names:
+        return True
+
+    connected = any(
+        device_names_match(source_name, device_name)
+        for device_name in connected_device_names
+    )
+    if not connected:
+        print(f'[DEBUG] Skipping disconnected TWAIN scanner: {source_name}')
+    return connected
+
+
+def dedupe_scanners(scanners):
+    seen = set()
+    unique = []
+    for scanner in scanners:
+        key = normalize_device_name(scanner)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(scanner)
+    return unique
 
 
 scan_state = {
@@ -65,11 +234,47 @@ scan_state = {
     'message': '',
     'results': [],
     'done': False,
+    'demoMode': False,
 }
 
-_dynamsoft_cvr = None
-_dynamsoft_error = None
-_dynamsoft_lock = threading.Lock()
+DECODE_DMTX_TIMEOUT_MS = int(os.environ.get('LABSCAN_DMTX_TIMEOUT_MS', '80'))
+DECODE_WELL_BUDGET_SECONDS = float(
+    os.environ.get('LABSCAN_WELL_DECODE_BUDGET_SECONDS', '2.5'))
+DECODE_CROP_GROUP_BUDGET_SECONDS = float(
+    os.environ.get('LABSCAN_CROP_GROUP_BUDGET_SECONDS', '8.0'))
+DECODE_MAX_INPUT_SIDE = int(os.environ.get('LABSCAN_MAX_DECODE_SIDE', '420'))
+DECODE_MIN_CROP_SIDE = int(os.environ.get('LABSCAN_MIN_CROP_SIDE', '18'))
+DECODE_MAX_VARIANTS_PER_WELL = int(
+    os.environ.get('LABSCAN_MAX_VARIANTS_PER_WELL', '48'))
+DECODE_QUICK_PROBE_CROPS = int(os.environ.get(
+    'LABSCAN_QUICK_PROBE_CROPS', '3'))
+DECODE_QUICK_PROBE_BUDGET_SECONDS = float(os.environ.get(
+    'LABSCAN_QUICK_PROBE_BUDGET_SECONDS', '0.40'))
+DECODE_WORKER_DEFAULT_MAX = int(os.environ.get(
+    'LABSCAN_DECODE_WORKER_DEFAULT_MAX', '8'))
+FAST_RETRY_ENABLED = os.environ.get(
+    'LABSCAN_FAST_RETRY_ENABLED', '1').strip().lower() not in (
+        '0', 'false', 'no')
+FAST_RETRY_MAX_WELLS = int(os.environ.get(
+    'LABSCAN_FAST_RETRY_MAX_WELLS', '12'))
+FAST_RETRY_MAX_CROPS = int(os.environ.get(
+    'LABSCAN_FAST_RETRY_MAX_CROPS', '10'))
+FAST_RETRY_WELL_BUDGET_SECONDS = float(os.environ.get(
+    'LABSCAN_FAST_RETRY_WELL_BUDGET_SECONDS', '4.0'))
+FAST_RETRY_TOTAL_BUDGET_SECONDS = float(os.environ.get(
+    'LABSCAN_FAST_RETRY_TOTAL_BUDGET_SECONDS', '15'))
+DECODE_TIMING_ENABLED = os.environ.get(
+    'LABSCAN_DEBUG_TIMING', '1').strip().lower() not in ('0', 'false', 'no')
+DECODE_SLOW_LOG_SECONDS = float(
+    os.environ.get('LABSCAN_SLOW_DECODE_LOG_SECONDS', '0.75'))
+BARCODE_TEXT_PATTERN = os.environ.get(
+    'LABSCAN_BARCODE_PATTERN', r'[A-Z]{4}\d{6}')
+SCAN_DPI_LIST_DEFAULT = '400'
+SCAN_QUALITY_SHARPNESS_WARNING = float(
+    os.environ.get('LABSCAN_SHARPNESS_WARNING_THRESHOLD', '1800'))
+ALLOW_DUPLICATE_BARCODES = os.environ.get(
+    'LABSCAN_ALLOW_DUPLICATE_BARCODES', ''
+).strip().lower() in ('1', 'true', 'yes')
 
 
 def get_configured_env_var(name):
@@ -117,7 +322,8 @@ def start_scan():
 
     global scan_state
     scan_state = {'running': True, 'progress': 0,
-                  'message': f'Received scanner name: "{scanner_name}"', 'results': [], 'done': False}
+                  'message': f'Received scanner name: "{scanner_name}"', 'results': [], 'done': False,
+                  'demoMode': False}
 
     thread = threading.Thread(target=run_scan, args=(
         rows, cols, row_labels, scanner_name))
@@ -133,6 +339,277 @@ def scan_progress():
 
 
 # ── Image preprocessing (ported from dmscanlib's Image::applyFilters) ──────────
+
+def normalize_decode_input(image_np):
+    """
+    Keep libdmtx inputs within a predictable size range.
+    Very large flatbed crops can turn one failed decode into seconds of work.
+    """
+    import cv2
+
+    if image_np is None or image_np.size == 0:
+        return None
+
+    if len(image_np.shape) == 3:
+        image_np = cv2.cvtColor(image_np, cv2.COLOR_BGR2GRAY)
+
+    h, w = image_np.shape[:2]
+    if h < DECODE_MIN_CROP_SIDE or w < DECODE_MIN_CROP_SIDE:
+        return None
+
+    largest_side = max(h, w)
+    if largest_side <= DECODE_MAX_INPUT_SIDE:
+        return image_np
+
+    scale = DECODE_MAX_INPUT_SIDE / largest_side
+    return cv2.resize(
+        image_np,
+        (max(1, int(w * scale)), max(1, int(h * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def stretch_contrast(gray_np, low_percentile=1.0, high_percentile=99.0):
+    import cv2
+    import numpy as np
+
+    if gray_np is None or gray_np.size == 0:
+        return gray_np
+
+    low, high = np.percentile(gray_np, (low_percentile, high_percentile))
+    if high <= low + 1:
+        return gray_np.copy()
+
+    stretched = (gray_np.astype(np.float32) - low) * (255.0 / (high - low))
+    return np.clip(stretched, 0, 255).astype(np.uint8)
+
+
+def normalize_illumination(gray_np):
+    """
+    Correct slow lighting/scanner-bed variation while preserving barcode edges.
+    Works for flatbed banding and camera photos with uneven light.
+    """
+    import cv2
+
+    gray_np = normalize_decode_input(gray_np)
+    if gray_np is None:
+        return None
+
+    h, w = gray_np.shape[:2]
+    sigma = max(9, int(min(h, w) * 0.16))
+    background = cv2.GaussianBlur(gray_np, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    corrected = cv2.divide(gray_np, background, scale=128)
+    corrected = stretch_contrast(corrected, 0.5, 99.5)
+    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(
+        corrected)
+
+
+def normalize_full_image_for_detection(gray_np):
+    """
+    Full-bed version of illumination correction. Keeps the original dimensions so
+    detected barcode coordinates still map directly to the source image.
+    """
+    import cv2
+
+    if gray_np is None or gray_np.size == 0:
+        return gray_np
+
+    if len(gray_np.shape) == 3:
+        gray_np = cv2.cvtColor(gray_np, cv2.COLOR_BGR2GRAY)
+
+    h, w = gray_np.shape[:2]
+    sigma = max(31, int(min(h, w) * 0.025))
+    background = cv2.GaussianBlur(gray_np, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    corrected = cv2.divide(gray_np, background, scale=128)
+    corrected = stretch_contrast(corrected, 0.4, 99.7)
+    return cv2.createCLAHE(clipLimit=1.8, tileGridSize=(12, 12)).apply(
+        corrected)
+
+
+def deblur_motion(gray_np, length=5, axis='x', noise=0.018):
+    """
+    Small Wiener-style motion deblur for scanner smear. It is intentionally
+    conservative because ringing can make DataMatrix cells harder to read.
+    """
+    import numpy as np
+
+    gray_np = normalize_decode_input(gray_np)
+    if gray_np is None:
+        return None
+
+    h, w = gray_np.shape[:2]
+    if length < 3 or h < length or w < length:
+        return None
+
+    psf = np.zeros((h, w), dtype=np.float32)
+    cy, cx = h // 2, w // 2
+    half = length // 2
+
+    if axis == 'y':
+        psf[cy - half:cy + half + 1, cx] = 1.0
+    else:
+        psf[cy, cx - half:cx + half + 1] = 1.0
+
+    psf /= psf.sum()
+    psf = np.fft.ifftshift(psf)
+    image = gray_np.astype(np.float32) / 255.0
+    image_fft = np.fft.fft2(image)
+    psf_fft = np.fft.fft2(psf)
+    restored = np.fft.ifft2(
+        image_fft * np.conj(psf_fft) /
+        (np.abs(psf_fft) ** 2 + noise)
+    )
+    restored = np.real(restored)
+    restored = np.clip(restored * 255.0, 0, 255).astype(np.uint8)
+    return stretch_contrast(restored, 0.7, 99.3)
+
+
+def scanner_blur_repair_variants(gray_np):
+    """
+    Generate focused repairs for scans where modules are smeared by the scanner
+    transport or optics. These run on small crops only and are bounded upstream.
+    """
+    import cv2
+    import numpy as np
+
+    gray_np = normalize_decode_input(gray_np)
+    if gray_np is None:
+        return []
+
+    variants = []
+    seen = set()
+
+    def add(image):
+        image = normalize_decode_input(image)
+        if image is None:
+            return
+        key = (
+            image.shape,
+            image.tobytes()[:96],
+            image.tobytes()[-96:],
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        variants.append(image.copy())
+
+    def directional_sharpen(image, axis='x', amount=0.85):
+        if axis == 'y':
+            kernel = np.array(
+                [[0, -amount, 0],
+                 [0, 1 + 2 * amount, 0],
+                 [0, -amount, 0]],
+                dtype=np.float32,
+            )
+        else:
+            kernel = np.array(
+                [[0, 0, 0],
+                 [-amount, 1 + 2 * amount, -amount],
+                 [0, 0, 0]],
+                dtype=np.float32,
+            )
+        return cv2.filter2D(image, -1, kernel)
+
+    base_sources = [gray_np]
+    illum = normalize_illumination(gray_np)
+    if illum is not None:
+        base_sources.append(illum)
+    base_sources.append(stretch_contrast(gray_np, 0.5, 99.5))
+    base_sources.append(cv2.createCLAHE(
+        clipLimit=3.0, tileGridSize=(4, 4)).apply(gray_np))
+
+    for source in base_sources:
+        add(source)
+        x_sharp = directional_sharpen(source, 'x', 0.95)
+        y_sharp = directional_sharpen(source, 'y', 0.75)
+        laplace = cv2.addWeighted(
+            source, 1.55,
+            cv2.GaussianBlur(source, (0, 0), 0.85), -0.55,
+            0,
+        )
+        add(x_sharp)
+        add(y_sharp)
+        add(laplace)
+
+        for repaired in (x_sharp, y_sharp, laplace):
+            _, otsu = cv2.threshold(
+                repaired, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            add(otsu)
+            add(cv2.bitwise_not(otsu))
+
+    for axis in ('x', 'y'):
+        for length in (3, 5, 7):
+            repaired = deblur_motion(gray_np, length=length, axis=axis)
+            if repaired is not None:
+                add(repaired)
+
+    h, w = gray_np.shape[:2]
+    if max(h, w) < DECODE_MAX_INPUT_SIDE * 0.72:
+        for scale in (1.6, 2.2):
+            resized = cv2.resize(
+                gray_np,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            add(resized)
+            add(directional_sharpen(resized, 'x', 0.75))
+
+    return variants
+
+
+def order_quad_points(points):
+    import numpy as np
+
+    pts = np.array(points, dtype='float32')
+    ordered = np.zeros((4, 2), dtype='float32')
+    sums = pts.sum(axis=1)
+    diffs = np.diff(pts, axis=1)
+    ordered[0] = pts[np.argmin(sums)]
+    ordered[2] = pts[np.argmax(sums)]
+    ordered[1] = pts[np.argmin(diffs)]
+    ordered[3] = pts[np.argmax(diffs)]
+    return ordered
+
+
+def warp_quad(gray_np, points, output_side=None):
+    import cv2
+    import numpy as np
+
+    if gray_np is None or gray_np.size == 0:
+        return None
+
+    box = order_quad_points(points)
+    width = max(
+        np.linalg.norm(box[1] - box[0]),
+        np.linalg.norm(box[2] - box[3]),
+    )
+    height = max(
+        np.linalg.norm(box[2] - box[1]),
+        np.linalg.norm(box[3] - box[0]),
+    )
+    if width < DECODE_MIN_CROP_SIDE or height < DECODE_MIN_CROP_SIDE:
+        return None
+
+    if output_side is None:
+        output_side = int(max(width, height) * 1.15)
+    output_side = max(DECODE_MIN_CROP_SIDE, min(DECODE_MAX_INPUT_SIDE,
+                                                int(output_side)))
+
+    dst = np.array([
+        [0, 0],
+        [output_side - 1, 0],
+        [output_side - 1, output_side - 1],
+        [0, output_side - 1],
+    ], dtype='float32')
+    matrix = cv2.getPerspectiveTransform(box, dst)
+    return cv2.warpPerspective(
+        gray_np,
+        matrix,
+        (output_side, output_side),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
 
 def preprocess_well(well_gray_np):
     """
@@ -164,7 +641,20 @@ def preprocess_well(well_gray_np):
     return result
 
 
-def decode_well(well_gray_np):
+def is_plausible_barcode_text(text):
+    if not text:
+        return False
+
+    text = text.strip()
+    if len(text) < 10 or len(text) > 10:
+        return False
+
+    # Current lab tube codes are four uppercase letters followed by six digits.
+    # This rejects partial/garbled libdmtx reads such as NUAC85 or NU64k99871707.
+    return re.fullmatch(BARCODE_TEXT_PATTERN, text) is not None
+
+
+def decode_well(well_gray_np, label=None, budget_seconds=None):
     """
     Decode a single well image (grayscale numpy array).
     Mirrors dmscanlib's two-attempt strategy:
@@ -177,15 +667,48 @@ def decode_well(well_gray_np):
     from PIL import Image as PILImage
     import cv2
 
+    started_at = time.monotonic()
+    budget_seconds = (
+        DECODE_WELL_BUDGET_SECONDS
+        if budget_seconds is None
+        else budget_seconds
+    )
+
+    well_gray_np = normalize_decode_input(well_gray_np)
+    if well_gray_np is None:
+        return None
+
     processed = preprocess_well(well_gray_np)
+    illum = normalize_illumination(well_gray_np)
+    if illum is None:
+        illum = well_gray_np
+    illum_processed = preprocess_well(illum)
     clahe = cv2.createCLAHE(
         clipLimit=2.0, tileGridSize=(4, 4)).apply(well_gray_np)
+    clahe_strong = cv2.createCLAHE(
+        clipLimit=4.0, tileGridSize=(3, 3)).apply(well_gray_np)
     _, otsu = cv2.threshold(well_gray_np, 0, 255,
                             cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, illum_otsu = cv2.threshold(illum, 0, 255,
+                                  cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    adaptive_mean = cv2.adaptiveThreshold(
+        well_gray_np, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY, 31, 7)
+    adaptive_gaussian = cv2.adaptiveThreshold(
+        well_gray_np, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, 31, 7)
+    adaptive_gaussian_tight = cv2.adaptiveThreshold(
+        illum, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, 21, 3)
+    equalized = cv2.equalizeHist(well_gray_np)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+    otsu_open = cv2.morphologyEx(otsu, cv2.MORPH_OPEN, kernel, iterations=1)
+    illum_otsu_close = cv2.morphologyEx(
+        illum_otsu, cv2.MORPH_CLOSE, kernel, iterations=1)
 
     def with_quiet_zone(image, value=255):
         h, w = image.shape
-        border = max(8, int(min(h, w) * 0.18))
+        border = max(10, int(min(h, w) * 0.18))
         return cv2.copyMakeBorder(
             image,
             border,
@@ -198,25 +721,68 @@ def decode_well(well_gray_np):
 
     attempts = [
         well_gray_np,
+        illum,
         processed,
+        illum_processed,
         clahe,
+        clahe_strong,
+        equalized,
         otsu,
+        illum_otsu,
+        otsu_open,
+        illum_otsu_close,
+        adaptive_mean,
+        adaptive_gaussian,
+        adaptive_gaussian_tight,
         cv2.bitwise_not(well_gray_np),
+        cv2.bitwise_not(illum),
         cv2.bitwise_not(processed),
+        cv2.bitwise_not(illum_processed),
         cv2.bitwise_not(clahe),
+        cv2.bitwise_not(clahe_strong),
+        cv2.bitwise_not(equalized),
+        cv2.bitwise_not(otsu),
+        cv2.bitwise_not(illum_otsu),
+        cv2.bitwise_not(adaptive_mean),
+        cv2.bitwise_not(adaptive_gaussian),
+        cv2.bitwise_not(adaptive_gaussian_tight),
         with_quiet_zone(well_gray_np, 255),
+        with_quiet_zone(illum, 255),
         with_quiet_zone(processed, 255),
+        with_quiet_zone(illum_processed, 255),
+        with_quiet_zone(clahe, 255),
+        with_quiet_zone(clahe_strong, 255),
+        with_quiet_zone(equalized, 255),
+        with_quiet_zone(otsu, 255),
+        with_quiet_zone(illum_otsu, 255),
+        with_quiet_zone(adaptive_gaussian, 255),
+        with_quiet_zone(adaptive_gaussian_tight, 255),
+        with_quiet_zone(cv2.bitwise_not(otsu), 255),
+        with_quiet_zone(cv2.bitwise_not(illum_otsu), 255),
         with_quiet_zone(cv2.bitwise_not(well_gray_np), 255),
         with_quiet_zone(cv2.bitwise_not(processed), 255),
     ]
 
     # Attempt 2 — scale to 75 % (dmscanlib's shrink+1 fallback)
-    h, w = processed.shape
-    for image in (well_gray_np, processed, clahe, cv2.bitwise_not(processed)):
-        attempts.append(cv2.resize(image, (max(1, int(w * 0.75)), max(1, int(h * 0.75))),
-                                   interpolation=cv2.INTER_AREA))
-        attempts.append(cv2.resize(image, (max(1, int(w * 1.5)), max(1, int(h * 1.5))),
-                                   interpolation=cv2.INTER_CUBIC))
+    for image in (
+        well_gray_np,
+        illum,
+        processed,
+        illum_processed,
+        clahe,
+        clahe_strong,
+        otsu,
+        illum_otsu,
+        adaptive_gaussian,
+        adaptive_gaussian_tight,
+    ):
+        ih, iw = image.shape
+        for scale in (0.75, 1.35):
+            attempts.append(cv2.resize(
+                image,
+                (max(1, int(iw * scale)), max(1, int(ih * scale))),
+                interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
+            ))
 
     rotations = {
         90: cv2.ROTATE_90_CLOCKWISE,
@@ -224,14 +790,26 @@ def decode_well(well_gray_np):
         270: cv2.ROTATE_90_COUNTERCLOCKWISE,
     }
     seen_attempts = set()
+    attempted_count = 0
     for attempt in attempts:
-        oriented_attempts = [
-            attempt,
-            cv2.flip(attempt, 1),
-            cv2.flip(attempt, 0),
-        ]
+        oriented_attempts = [attempt]
+        if attempted_count > 24:
+            oriented_attempts.extend((
+                cv2.flip(attempt, 1),
+                cv2.flip(attempt, 0),
+            ))
 
         for oriented in oriented_attempts:
+            elapsed = time.monotonic() - started_at
+            if elapsed > budget_seconds:
+                if DECODE_TIMING_ENABLED:
+                    print(
+                        f'[TIMING] dmtx timeout budget hit for '
+                        f'{label or "crop"} after {attempted_count} attempts '
+                        f'in {elapsed:.2f}s'
+                    )
+                return None
+
             oriented_key = (
                 oriented.shape,
                 oriented.tobytes()[:128],
@@ -242,215 +820,84 @@ def decode_well(well_gray_np):
             seen_attempts.add(oriented_key)
 
             for angle in (0, 90, 180, 270):
+                elapsed = time.monotonic() - started_at
+                if elapsed > budget_seconds:
+                    if DECODE_TIMING_ENABLED:
+                        print(
+                            f'[TIMING] dmtx timeout budget hit for '
+                            f'{label or "crop"} after {attempted_count} '
+                            f'attempts in {elapsed:.2f}s'
+                        )
+                    return None
+
                 candidate = oriented if angle == 0 else cv2.rotate(
                     oriented, rotations[angle])
-                results = dmtx_decode(PILImage.fromarray(candidate),
-                                      timeout=350, max_count=1)
-                if results:
-                    return results[0].data.decode('utf-8').strip()
+
+                dmtx_options = (
+                    {'shrink': 1},
+                    {'shrink': 2},
+                    {'shrink': 3},
+                )
+
+                for option in dmtx_options:
+                    elapsed = time.monotonic() - started_at
+                    if elapsed > budget_seconds:
+                        if DECODE_TIMING_ENABLED:
+                            print(
+                                f'[TIMING] dmtx timeout budget hit for '
+                                f'{label or "crop"} after {attempted_count} '
+                                f'attempts in {elapsed:.2f}s'
+                            )
+                        return None
+
+                    attempted_count += 1
+                    attempt_started_at = time.monotonic()
+                    results = dmtx_decode(
+                        PILImage.fromarray(candidate),
+                        timeout=DECODE_DMTX_TIMEOUT_MS,
+                        max_count=1,
+                        **option,
+                    )
+                    attempt_elapsed = time.monotonic() - attempt_started_at
+                    if (DECODE_TIMING_ENABLED
+                            and attempt_elapsed > DECODE_SLOW_LOG_SECONDS):
+                        print(
+                            f'[TIMING] slow dmtx attempt for '
+                            f'{label or "crop"}: {attempt_elapsed:.2f}s '
+                            f'shape={candidate.shape} option={option}'
+                        )
+                    if results:
+                        decoded_text = results[0].data.decode(
+                            'utf-8', errors='replace').strip()
+                        if not is_plausible_barcode_text(decoded_text):
+                            if DECODE_TIMING_ENABLED:
+                                print(
+                                    f'[TIMING] rejected implausible dmtx '
+                                    f'result for {label or "crop"}: '
+                                    f'{decoded_text!r}'
+                                )
+                            continue
+
+                        if DECODE_TIMING_ENABLED:
+                            print(
+                                f'[TIMING] dmtx decoded {label or "crop"} '
+                                f'in {time.monotonic() - started_at:.2f}s '
+                                f'after {attempted_count} attempts '
+                                f'option={option}'
+                            )
+                        return decoded_text
+
+    elapsed = time.monotonic() - started_at
+    if DECODE_TIMING_ENABLED and elapsed > DECODE_SLOW_LOG_SECONDS:
+        print(
+            f'[TIMING] dmtx failed {label or "crop"} '
+            f'in {elapsed:.2f}s after {attempted_count} attempts'
+        )
 
     return None
 
 
 # ── Plate detection & well-grid extraction ─────────────────────────────────────
-
-def get_dynamsoft_reader():
-    """
-    Return a cached Dynamsoft CaptureVisionRouter, or None when the SDK/license
-    is not configured. Set DYNAMSOFT_LICENSE_KEY before starting Flask, or save
-    it to the Windows User environment.
-    """
-    global _dynamsoft_cvr, _dynamsoft_error
-
-    with _dynamsoft_lock:
-        if _dynamsoft_cvr is not None:
-            return _dynamsoft_cvr
-        if _dynamsoft_error is not None:
-            return None
-
-        license_key = get_configured_env_var('DYNAMSOFT_LICENSE_KEY')
-        if not license_key:
-            _dynamsoft_error = 'DYNAMSOFT_LICENSE_KEY is not set'
-            print(f'[DEBUG] Dynamsoft disabled: {_dynamsoft_error}')
-            return None
-
-        try:
-            from dynamsoft_barcode_reader_bundle import (
-                CaptureVisionRouter,
-                EnumErrorCode,
-                LicenseManager,
-            )
-
-            error_code, error_message = LicenseManager.init_license(
-                license_key)
-            ok_code = getattr(EnumErrorCode.EC_OK,
-                              'value', EnumErrorCode.EC_OK)
-            if error_code not in (ok_code, EnumErrorCode.EC_OK):
-                _dynamsoft_error = (
-                    f'license error {error_code}: {error_message}'
-                )
-                print(f'[DEBUG] Dynamsoft disabled: {_dynamsoft_error}')
-                return None
-
-            _dynamsoft_cvr = CaptureVisionRouter()
-            print('[DEBUG] Dynamsoft barcode reader enabled')
-            return _dynamsoft_cvr
-        except Exception as exc:
-            _dynamsoft_error = str(exc)
-            print(f'[DEBUG] Dynamsoft disabled: {_dynamsoft_error}')
-            return None
-
-
-def get_dynamsoft_item_text(item):
-    for attr in ('get_text', 'get_text_result', 'get_barcode_text'):
-        method = getattr(item, attr, None)
-        if callable(method):
-            text = method()
-            if text:
-                return str(text).strip()
-
-    text = getattr(item, 'text', None) or getattr(item, 'barcode_text', None)
-    return str(text).strip() if text else None
-
-
-def get_dynamsoft_item_center(item):
-    location = None
-    method = getattr(item, 'get_location', None)
-    if callable(method):
-        location = method()
-    location = location or getattr(item, 'location', None)
-    if location is None:
-        return None
-
-    points = getattr(location, 'points', None)
-    if points is None and isinstance(location, dict):
-        points = location.get('points')
-    if not points:
-        return None
-
-    coords = []
-    for point in points:
-        if isinstance(point, dict):
-            coords.append((float(point.get('x', 0)), float(point.get('y', 0))))
-        elif hasattr(point, 'x') and hasattr(point, 'y'):
-            coords.append((float(point.x), float(point.y)))
-        else:
-            coords.append((float(point[0]), float(point[1])))
-
-    if not coords:
-        return None
-    return (
-        sum(point[0] for point in coords) / len(coords),
-        sum(point[1] for point in coords) / len(coords),
-    )
-
-
-def capture_dynamsoft_items(cvr, image_path):
-    from dynamsoft_barcode_reader_bundle import EnumPresetTemplate
-
-    result = cvr.capture(image_path, EnumPresetTemplate.PT_READ_BARCODES.value)
-    method = getattr(result, 'get_items', None)
-    if callable(method):
-        return method() or []
-
-    items = getattr(result, 'items', None)
-    return items or []
-
-
-def decode_plate_with_dynamsoft(plate_np, rows, cols, barcode_layout=None):
-    cvr = get_dynamsoft_reader()
-    if cvr is None:
-        return {}
-
-    import cv2
-
-    image_path = os.path.join(tempfile.gettempdir(),
-                              'labscan_dynamsoft_plate.png')
-    cv2.imwrite(image_path, plate_np)
-
-    try:
-        items = capture_dynamsoft_items(cvr, image_path)
-    except Exception as exc:
-        print(f'[DEBUG] Dynamsoft plate decode failed: {exc}')
-        return {}
-
-    decoded = []
-    for item in items:
-        text = get_dynamsoft_item_text(item)
-        center = get_dynamsoft_item_center(item)
-        if text and center:
-            decoded.append((center[0], center[1], text))
-
-    if not decoded:
-        return {}
-
-    if barcode_layout:
-        anchors = {
-            position: ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
-            for position, rect in barcode_layout.items()
-        }
-        layout = {}
-        for x, y, text in sorted(decoded, key=lambda item: item[1]):
-            remaining = {
-                position: anchor
-                for position, anchor in anchors.items()
-                if position not in layout
-            }
-            if not remaining:
-                break
-            position = min(
-                remaining,
-                key=lambda key: ((remaining[key][0] - x) ** 2
-                                 + (remaining[key][1] - y) ** 2),
-            )
-            layout[position] = text
-
-        print(
-            f'[DEBUG] Dynamsoft decoded {len(layout)} barcodes from whole plate')
-        return layout
-
-    decoded = sorted(decoded, key=lambda item: (
-        item[1], item[0]))[:rows * cols]
-    layout = {}
-    for row_idx in range(rows):
-        row = sorted(decoded[row_idx * cols:(row_idx + 1) * cols],
-                     key=lambda item: item[0])
-        for col_idx, item in enumerate(row):
-            if col_idx < cols:
-                layout[(row_idx, col_idx)] = item[2]
-
-    print(f'[DEBUG] Dynamsoft decoded {len(layout)} barcodes from whole plate')
-    return layout
-
-
-def decode_crop_with_dynamsoft(crop_np):
-    cvr = get_dynamsoft_reader()
-    if cvr is None:
-        return None
-
-    import cv2
-
-    fd, image_path = tempfile.mkstemp(
-        prefix='labscan_dynamsoft_crop_', suffix='.png')
-    os.close(fd)
-    try:
-        cv2.imwrite(image_path, crop_np)
-        with _dynamsoft_lock:
-            items = capture_dynamsoft_items(cvr, image_path)
-        for item in items:
-            text = get_dynamsoft_item_text(item)
-            if text:
-                return text
-    except Exception as exc:
-        print(f'[DEBUG] Dynamsoft crop decode failed: {exc}')
-    finally:
-        try:
-            os.remove(image_path)
-        except OSError:
-            pass
-
-    return None
-
 
 FRAME_X_RATIO = 0.04
 FRAME_Y_RATIO = 0.03
@@ -793,6 +1240,548 @@ def crop_well(plate_np, row_idx, col_idx, rows, cols, barcode_layout=None):
     return plate_np[y1:y2, x1:x2]
 
 
+def expand_rect_around_center(rect, max_w, max_h, factor, max_side=None):
+    x1, y1, x2, y2 = rect
+    cx = (x1 + x2) / 2
+    cy = (y1 + y2) / 2
+    side = max(x2 - x1, y2 - y1) * factor
+
+    if max_side is not None:
+        side = min(side, max_side)
+
+    return clamp_rect(
+        int(cx - side / 2),
+        int(cy - side / 2),
+        int(cx + side / 2),
+        int(cy + side / 2),
+        max_w,
+        max_h,
+    )
+
+
+def unique_rects(rects):
+    seen = set()
+    unique = []
+
+    for rect in rects:
+        key = tuple(rect)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(rect)
+
+    return unique
+
+
+def append_guarded_crop(crops, image_np, rect):
+    x1, y1, x2, y2 = rect
+    crop = image_np[y1:y2, x1:x2]
+
+    if crop.size == 0:
+        return
+
+    h, w = crop.shape[:2]
+    if h < DECODE_MIN_CROP_SIDE or w < DECODE_MIN_CROP_SIDE:
+        return
+
+    crops.append(crop.copy())
+
+
+def extract_barcode_core_variants(crop_np):
+    """
+    Extract the bright printed barcode patch from inside a wider well crop.
+    Flatbed scans often include a dark circular well rim around the label; that
+    extra background makes libdmtx much slower and less reliable.
+    """
+    import cv2
+    import numpy as np
+
+    gray = normalize_decode_input(crop_np)
+    if gray is None:
+        return []
+
+    h, w = gray.shape[:2]
+    if h < DECODE_MIN_CROP_SIDE * 2 or w < DECODE_MIN_CROP_SIDE * 2:
+        return []
+
+    variants = []
+    seen = set()
+
+    def add_variant(image):
+        image = normalize_decode_input(image)
+        if image is None:
+            return
+        key = (
+            image.shape,
+            image.tobytes()[:96],
+            image.tobytes()[-96:],
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        variants.append(image.copy())
+
+    corrected = normalize_illumination(gray)
+    sources = [gray]
+    if corrected is not None:
+        sources.append(corrected)
+
+    def add_detail_core_variants(source):
+        source = normalize_decode_input(source)
+        if source is None:
+            return
+
+        detail = cv2.createCLAHE(
+            clipLimit=3.2, tileGridSize=(4, 4)).apply(source)
+        blur = cv2.GaussianBlur(detail, (3, 3), 0)
+        edges = cv2.Canny(blur, 32, 96)
+        dark_cutoff = float(np.percentile(detail, 38))
+        dark_mask = (detail <= dark_cutoff).astype('uint8') * 255
+
+        for mask in (edges, dark_mask):
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel,
+                                    iterations=1)
+            mask = cv2.dilate(mask, kernel, iterations=1)
+
+            contours, _ = cv2.findContours(
+                mask,
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE
+            )
+
+            candidates = []
+            for contour in contours:
+                x, y, bw, bh = cv2.boundingRect(contour)
+                if bw < w * 0.12 or bh < h * 0.12:
+                    continue
+                if bw > w * 0.92 or bh > h * 0.92:
+                    continue
+
+                squareness = min(bw, bh) / max(bw, bh)
+                if squareness < 0.42:
+                    continue
+
+                patch = detail[y:y + bh, x:x + bw]
+                if patch.size == 0:
+                    continue
+
+                edge_density = float((edges[y:y + bh, x:x + bw] > 0).mean())
+                contrast = float(patch.std())
+                center_bias = 1 / (
+                    1 + abs((x + bw / 2) - w / 2) / max(1, w)
+                    + abs((y + bh / 2) - h / 2) / max(1, h)
+                )
+                score = (contrast + edge_density * 120) * squareness
+                score *= center_bias
+                candidates.append((score, x, y, bw, bh))
+
+            for _, x, y, bw, bh in sorted(candidates, reverse=True)[:3]:
+                cx = x + bw / 2
+                cy = y + bh / 2
+                for factor in (1.12, 1.32, 1.58):
+                    side = max(bw, bh) * factor
+                    x1, y1, x2, y2 = clamp_rect(
+                        int(cx - side / 2),
+                        int(cy - side / 2),
+                        int(cx + side / 2),
+                        int(cy + side / 2),
+                        w,
+                        h,
+                    )
+                    core = source[y1:y2, x1:x2]
+                    if core.size:
+                        add_variant(core)
+                        for repaired in scanner_blur_repair_variants(core)[:4]:
+                            add_variant(repaired)
+
+    for source in sources:
+        add_detail_core_variants(source)
+
+        clahe = cv2.createCLAHE(
+            clipLimit=2.6, tileGridSize=(4, 4)).apply(source)
+
+        for percentile in (55, 62, 68, 74, 80, 86):
+            cutoff = max(35, float(np.percentile(clahe, percentile)))
+            mask = (clahe >= cutoff).astype('uint8') * 255
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+            mask = cv2.morphologyEx(
+                mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+            mask = cv2.morphologyEx(
+                mask, cv2.MORPH_OPEN, kernel, iterations=1)
+
+            contours, _ = cv2.findContours(
+                mask,
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE
+            )
+
+            candidates = []
+            for contour in contours:
+                x, y, bw, bh = cv2.boundingRect(contour)
+                area = cv2.contourArea(contour)
+                if bw < w * 0.14 or bh < h * 0.14:
+                    continue
+                if bw > w * 0.94 or bh > h * 0.94:
+                    continue
+
+                fill = area / max(1, bw * bh)
+                squareness = min(bw, bh) / max(bw, bh)
+                if fill < 0.16 or squareness < 0.36:
+                    continue
+
+                center_bias = 1 / (
+                    1 + abs((x + bw / 2) - w / 2) / max(1, w)
+                    + abs((y + bh / 2) - h / 2) / max(1, h)
+                )
+                candidates.append((area * fill * squareness * center_bias,
+                                   contour, x, y, bw, bh))
+
+            if not candidates:
+                continue
+
+            candidates = sorted(candidates, key=lambda item: item[0],
+                                reverse=True)[:2]
+
+            for _, contour, x, y, bw, bh in candidates:
+                cx = x + bw / 2
+                cy = y + bh / 2
+
+                rect_pad_x = bw * 0.12
+                rect_pad_y = bh * 0.12
+                rx1, ry1, rx2, ry2 = clamp_rect(
+                    int(x - rect_pad_x),
+                    int(y - rect_pad_y),
+                    int(x + bw + rect_pad_x),
+                    int(y + bh + rect_pad_y),
+                    w,
+                    h,
+                )
+
+                side = max(bw, bh) * 1.26
+                sx1, sy1, sx2, sy2 = clamp_rect(
+                    int(cx - side / 2),
+                    int(cy - side / 2),
+                    int(cx + side / 2),
+                    int(cy + side / 2),
+                    w,
+                    h,
+                )
+
+                for x1, y1, x2, y2 in (
+                    (rx1, ry1, rx2, ry2),
+                    (sx1, sy1, sx2, sy2),
+                ):
+                    core = source[y1:y2, x1:x2]
+                    if core.size:
+                        add_variant(core)
+
+                rect = cv2.minAreaRect(contour)
+                box = cv2.boxPoints(rect)
+                warped = warp_quad(source, box)
+                if warped is not None:
+                    add_variant(warped)
+
+                perimeter = cv2.arcLength(contour, True)
+                approx = cv2.approxPolyDP(contour, 0.06 * perimeter, True)
+                if len(approx) == 4:
+                    warped = warp_quad(
+                        source,
+                        approx.reshape(4, 2),
+                        output_side=max(bw, bh) * 1.2,
+                    )
+                    if warped is not None:
+                        add_variant(warped)
+
+    return variants
+
+
+def crop_well_variants(plate_np, row_idx, col_idx, rows, cols, barcode_layout=None):
+    ph, pw = plate_np.shape[:2]
+    base_rect = get_barcode_rect(
+        plate_np, row_idx, col_idx, rows, cols, barcode_layout)
+
+    if barcode_layout:
+        max_side = estimate_median_layout_spacing(
+            barcode_layout, rows, cols) * 0.70
+    else:
+        geom = get_grid_geometry(plate_np, rows, cols)
+        max_side = min(geom['cell_w'] * 0.96, geom['cell_h'] * 0.82)
+
+    rects = [
+        expand_rect_around_center(base_rect, pw, ph, factor, max_side)
+        for factor in (0.72, 0.86, 1.0, 1.18, 1.42, 1.70)
+    ]
+
+    if not barcode_layout:
+        geom = get_grid_geometry(plate_np, rows, cols)
+        cell_w = geom['cell_w']
+        cell_h = geom['cell_h']
+        cx = geom['frame_x'] + (col_idx + 0.5) * cell_w
+        cy = geom['frame_y'] + (row_idx + 0.5) * cell_h
+        side = min(cell_w * 0.92, cell_h * 0.78)
+        rects.append(clamp_rect(
+            int(cx - side / 2),
+            int(cy - side / 2),
+            int(cx + side / 2),
+            int(cy + side / 2),
+            pw,
+            ph,
+        ))
+
+    crops = []
+    for rect in unique_rects(rects):
+        append_guarded_crop(crops, plate_np, rect)
+
+    return crops
+
+
+def crop_barcode_variants_from_layout(image_np, row_idx, col_idx, rows, cols, layout):
+    if (row_idx, col_idx) not in layout:
+        return []
+
+    max_h, max_w = image_np.shape[:2]
+    base_rect = layout[(row_idx, col_idx)]
+    spacing = estimate_median_layout_spacing(layout, rows, cols)
+    max_side = spacing * 0.78
+
+    # Try a slightly larger/context crop first. Some clear wells time out on a
+    # tight crop but decode quickly once enough quiet zone/well context is
+    # included, so this must be early in the normal decode path.
+    rects = [
+        expand_rect_around_center(base_rect, max_w, max_h, factor, max_side)
+        for factor in (1.28, 0.80, 1.55, 0.94, 1.08, 1.86)
+    ]
+
+    x1, y1, x2, y2 = base_rect
+    cx = (x1 + x2) / 2
+    cy = (y1 + y2) / 2
+    base_side = max(x2 - x1, y2 - y1)
+
+    for factor in (1.10, 1.38):
+        side = min(base_side * factor, max_side)
+        shift = min(spacing * 0.14, side * 0.24)
+        for dx, dy in (
+            (-shift, 0),
+            (shift, 0),
+            (0, -shift),
+            (0, shift),
+            (-shift, -shift),
+            (shift, -shift),
+            (-shift, shift),
+            (shift, shift),
+        ):
+            rects.append(clamp_rect(
+                int(cx + dx - side / 2),
+                int(cy + dy - side / 2),
+                int(cx + dx + side / 2),
+                int(cy + dy + side / 2),
+                max_w,
+                max_h,
+            ))
+
+    crops = []
+    for rect in unique_rects(rects):
+        append_guarded_crop(crops, image_np, rect)
+
+    return crops
+
+
+def normalize_crop_variants(crops):
+    normalized = []
+    seen = set()
+
+    def append_candidate(candidate):
+        crop = normalize_decode_input(candidate)
+        if crop is None:
+            return False
+
+        key = (
+            crop.shape,
+            crop.tobytes()[:96],
+            crop.tobytes()[-96:],
+        )
+        if key in seen:
+            return False
+
+        seen.add(key)
+        normalized.append(crop)
+        return True
+
+    source_crops = []
+    for crop in crops:
+        normalized_crop = normalize_decode_input(crop)
+        if normalized_crop is not None:
+            source_crops.append(normalized_crop)
+
+    if not source_crops:
+        return normalized
+
+    for crop in source_crops:
+        append_candidate(crop)
+        if len(normalized) >= DECODE_MAX_VARIANTS_PER_WELL:
+            return normalized
+
+    for crop in source_crops:
+        for candidate in extract_barcode_core_variants(crop):
+            if append_candidate(candidate):
+                if len(normalized) >= DECODE_MAX_VARIANTS_PER_WELL:
+                    return normalized
+
+    return normalized
+
+
+def score_decode_variant(image_np):
+    import cv2
+
+    crop = normalize_decode_input(image_np)
+    if crop is None:
+        return -1.0
+
+    h, w = crop.shape[:2]
+    squareness = min(h, w) / max(h, w)
+    contrast = float(crop.std())
+    edges = cv2.Canny(crop, 40, 120)
+    edge_density = float((edges > 0).mean())
+    size_score = min(1.0, min(h, w) / 120.0)
+    return (contrast * 0.65) + (edge_density * 140.0) + (
+        squareness * 18.0) + (size_score * 8.0)
+
+
+def prioritize_decode_variants(crops):
+    """
+    Keep the decode set broad but put crisp, square, high-detail crops first.
+    """
+    normalized = normalize_crop_variants(crops)
+    original_count = min(len(crops), len(normalized))
+    if len(normalized) <= original_count:
+        return normalized
+
+    anchored = normalized[:original_count]
+    ranked = sorted(
+        normalized[original_count:],
+        key=score_decode_variant,
+        reverse=True,
+    )
+    return anchored + ranked[:DECODE_MAX_VARIANTS_PER_WELL - len(anchored)]
+
+
+def decode_crop_variants(crops, label=None):
+    started_at = time.monotonic()
+
+    if not crops:
+        if DECODE_TIMING_ENABLED:
+            print(f'[TIMING] no valid crop variants for {label or "well"}')
+        return None
+
+    # --- Fast path: try raw/original crops before generating expensive
+    # derived variants. Most clear-barcode wells decode here, skipping
+    # the costly extract_barcode_core_variants pipeline entirely. ---
+    raw_crops = []
+    seen_raw = set()
+    for crop in crops:
+        normalized = normalize_decode_input(crop)
+        if normalized is None:
+            continue
+        key = (
+            normalized.shape,
+            normalized.tobytes()[:96],
+            normalized.tobytes()[-96:],
+        )
+        if key in seen_raw:
+            continue
+        seen_raw.add(key)
+        raw_crops.append(normalized)
+
+    for idx, crop in enumerate(raw_crops[:DECODE_QUICK_PROBE_CROPS]):
+        elapsed = time.monotonic() - started_at
+        remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
+        if remaining <= 0:
+            return None
+
+        barcode = decode_well(
+            crop,
+            label=f'{label or "well"} raw crop {idx}',
+            budget_seconds=min(DECODE_QUICK_PROBE_BUDGET_SECONDS, remaining),
+        )
+        if barcode:
+            if DECODE_TIMING_ENABLED:
+                print(
+                    f'[TIMING] decoded {label or "well"} on raw crop {idx} '
+                    f'in {time.monotonic() - started_at:.2f}s (fast path)'
+                )
+            return barcode
+
+    # --- Slow path: expand to full derived variant set for harder wells. ---
+    prepared_at = time.monotonic()
+    crops = prioritize_decode_variants(crops)
+
+    if not crops:
+        if DECODE_TIMING_ENABLED:
+            print(f'[TIMING] no valid expanded variants for {label or "well"}')
+        return None
+
+    if DECODE_TIMING_ENABLED:
+        prep_elapsed = time.monotonic() - prepared_at
+        if prep_elapsed > DECODE_SLOW_LOG_SECONDS:
+            print(
+                f'[TIMING] prepared {len(crops)} crop variants for '
+                f'{label or "well"} in {prep_elapsed:.2f}s'
+            )
+
+    for idx, crop in enumerate(crops[:DECODE_QUICK_PROBE_CROPS]):
+        elapsed = time.monotonic() - started_at
+        remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
+        if remaining <= 0:
+            return None
+
+        barcode = decode_well(
+            crop,
+            label=f'{label or "well"} quick crop {idx}',
+            budget_seconds=min(DECODE_QUICK_PROBE_BUDGET_SECONDS, remaining),
+        )
+        if barcode:
+            if DECODE_TIMING_ENABLED:
+                print(
+                    f'[TIMING] decoded {label or "well"} with quick '
+                    f'crop {idx} in {time.monotonic() - started_at:.2f}s'
+                )
+            return barcode
+
+    for idx, crop in enumerate(crops):
+        elapsed = time.monotonic() - started_at
+        remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
+        if remaining <= 0:
+            if DECODE_TIMING_ENABLED:
+                print(
+                    f'[TIMING] crop group budget hit before dmtx '
+                    f'for {label or "well"} at crop {idx}'
+                )
+            return None
+
+        barcode = decode_well(
+            crop,
+            label=f'{label or "well"} crop {idx}',
+            budget_seconds=min(DECODE_WELL_BUDGET_SECONDS, remaining),
+        )
+        if barcode:
+            if DECODE_TIMING_ENABLED:
+                print(
+                    f'[TIMING] decoded {label or "well"} with dmtx '
+                    f'crop {idx} in {time.monotonic() - started_at:.2f}s'
+                )
+            return barcode
+
+    elapsed = time.monotonic() - started_at
+    if DECODE_TIMING_ENABLED:
+        print(
+            f'[TIMING] failed {label or "well"} across {len(crops)} crops '
+            f'in {elapsed:.2f}s'
+        )
+
+    return None
+
+
 # ── Main scan worker ───────────────────────────────────────────────────────────
 # ── Barcode-first multi-plate detection ───────────────────────────────────────
 
@@ -1065,11 +2054,8 @@ def detect_a1_corner_from_notch(image_np, layout, rows, cols):
     grid_center = all_centers.mean(axis=0)
     spacing = estimate_median_layout_spacing(layout, rows, cols)
 
-    # Look outside each grid corner, away from the center of the plate.
-    outward_offset = spacing * 0.85
-    sample_size = spacing * 0.90
-
     scores = {}
+    score_details = {}
 
     for corner_name, key in required_corners.items():
         corner_center = np.array(
@@ -1086,20 +2072,35 @@ def detect_a1_corner_from_notch(image_np, layout, rows, cols):
 
         outward = outward / norm
 
-        sample_point = corner_center + outward * outward_offset
+        # A1 is marked by the physical plate corner, not the barcode itself.
+        # Sample several distances away from the barcode grid so scanner lid
+        # shadows/background gradients do not dominate a single point.
+        corner_scores = []
+        for offset_scale in (0.85, 1.2, 1.8, 2.5, 3.2, 4.0):
+            sample_point = corner_center + outward * spacing * offset_scale
 
-        score = sample_mean_near_point(
-            image_np,
-            sample_point[0],
-            sample_point[1],
-            sample_size
-        )
+            for size_scale in (0.9, 1.4, 2.0, 2.8):
+                corner_scores.append(sample_mean_near_point(
+                    image_np,
+                    sample_point[0],
+                    sample_point[1],
+                    spacing * size_scale
+                ))
 
-        scores[corner_name] = score
+        valid_scores = [score for score in corner_scores if score >= 0]
+        if not valid_scores:
+            scores[corner_name] = -1
+            score_details[corner_name] = []
+            continue
+
+        top_scores = sorted(valid_scores, reverse=True)[:3]
+        scores[corner_name] = float(np.mean(top_scores))
+        score_details[corner_name] = [float(score) for score in top_scores]
 
     a1_corner = max(scores, key=scores.get)
 
     print(f'[DEBUG] A1 notch corner scores: {scores}')
+    print(f'[DEBUG] A1 notch top sample scores: {score_details}')
     print(f'[DEBUG] A1 notch detected at: {a1_corner}')
 
     return a1_corner
@@ -1213,7 +2214,7 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
     ]
 
     median_side = max(18, float(np.median(sides)))
-    crop_side = int(median_side * 1.55)
+    crop_side = int(median_side * 1.28)
 
     max_h, max_w = image_np.shape
 
@@ -1239,14 +2240,53 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
         )
         return None
 
+    assigned_candidates = set()
+    snap_distances = []
+    expected_col_spacing = (
+        float(np.median(np.diff(sorted(col_positions)))) if cols > 1 else 0
+    )
+    expected_row_spacing = (
+        float(np.median(np.diff(sorted(row_positions)))) if rows > 1 else 0
+    )
+    max_snap_distance = max(
+        median_side * 2.2,
+        expected_col_spacing * 0.42 if expected_col_spacing else 0,
+        expected_row_spacing * 0.42 if expected_row_spacing else 0,
+    )
+
     for row_idx, row_v in enumerate(row_positions):
         for col_idx, col_u in enumerate(col_positions):
-            cx, cy = mean + col_u * main_axis + row_v * secondary_axis
+            predicted = mean + col_u * main_axis + row_v * secondary_axis
 
-            x1 = int(cx - crop_side / 2)
-            y1 = int(cy - crop_side / 2)
-            x2 = int(cx + crop_side / 2)
-            y2 = int(cy + crop_side / 2)
+            nearest_idx = None
+            nearest_distance = None
+
+            for candidate_idx, candidate_center in enumerate(centers):
+                if candidate_idx in assigned_candidates:
+                    continue
+
+                distance = float(np.linalg.norm(candidate_center - predicted))
+                if nearest_distance is None or distance < nearest_distance:
+                    nearest_idx = candidate_idx
+                    nearest_distance = distance
+
+            if (nearest_idx is not None
+                    and nearest_distance is not None
+                    and nearest_distance <= max_snap_distance):
+                assigned_candidates.add(nearest_idx)
+                snap_distances.append(nearest_distance)
+                cx, cy = centers[nearest_idx]
+                rx, ry, rw, rh = cluster[nearest_idx]['rect']
+                snapped_side = max(crop_side, int(max(rw, rh) * 1.35))
+                side = min(snapped_side, int(max_snap_distance * 1.55))
+            else:
+                cx, cy = predicted
+                side = crop_side
+
+            x1 = int(cx - side / 2)
+            y1 = int(cy - side / 2)
+            x2 = int(cx + side / 2)
+            y2 = int(cy + side / 2)
 
             layout[(row_idx, col_idx)] = clamp_rect(
                 x1,
@@ -1256,6 +2296,13 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
                 max_w,
                 max_h
             )
+
+    if snap_distances:
+        print(
+            f'[DEBUG] Plate {plate_index + 1}: snapped '
+            f'{len(snap_distances)} grid cells to detected barcode centers; '
+            f'median snap distance={float(np.median(snap_distances)):.1f}'
+        )
 
     if len(layout) < int(target * 0.65):
         print(
@@ -1454,17 +2501,78 @@ def get_decode_worker_count(total_to_decode):
             )
 
     cpu_count = os.cpu_count() or 4
-    return max(2, min(total_to_decode, cpu_count * 2, 16))
+    return max(
+        2,
+        min(total_to_decode, cpu_count, DECODE_WORKER_DEFAULT_MAX)
+    )
+
+
+def reject_duplicate_barcodes(results):
+    """
+    Tube barcodes should be unique within a scan. Duplicate successful reads are
+    more likely weak/false decodes than real repeated samples, so reject them by
+    default while preserving the rejected text for debugging/export inspection.
+    """
+    if ALLOW_DUPLICATE_BARCODES:
+        return []
+
+    by_plate_and_code = {}
+    for result in results:
+        if result.get('status') != 'success':
+            continue
+        barcode = result.get('barcode')
+        if not barcode:
+            continue
+        key = (result.get('plateId', 'Plate_1'), barcode)
+        by_plate_and_code.setdefault(key, []).append(result)
+
+    rejected = []
+    for (_plate_id, barcode), matches in by_plate_and_code.items():
+        if len(matches) <= 1:
+            continue
+
+        for result in matches:
+            result['status'] = 'error'
+            result['rejectedBarcode'] = barcode
+            result['barcode'] = None
+            result['sampleName'] = None
+            result['sampleType'] = None
+            result['decodeIssue'] = 'duplicate-barcode'
+            rejected.append(result)
+
+    if rejected:
+        print(
+            f'[DEBUG] Rejected {len(rejected)} duplicate barcode read(s): '
+            f'{sorted({r.get("position") for r in rejected})}'
+        )
+
+    return rejected
 
 
 def decode_plate_well(image_for_plate, layout, fallback_contour,
                       rows, cols, row_labels, plate_id, plate_index,
-                      row_idx, col_idx):
+                      row_idx, col_idx, predecoded_layout=None):
     position = f"{row_labels[row_idx]}{col_idx + 1}"
 
     try:
+        if predecoded_layout and (row_idx, col_idx) in predecoded_layout:
+            barcode = predecoded_layout[(row_idx, col_idx)]
+            if barcode:
+                return {
+                    'plateId': plate_id,
+                    'plateIndex': plate_index,
+                    'position': position,
+                    'row': row_idx,
+                    'col': col_idx,
+                    'status': 'success',
+                    'barcode': barcode,
+                    'sampleName': f'Sample {barcode}',
+                    'sampleType': 'Unknown',
+                    'decodeSource': 'whole-plate',
+                }
+
         if fallback_contour:
-            well_crop = crop_well(
+            crops = crop_well_variants(
                 image_for_plate,
                 row_idx,
                 col_idx,
@@ -1477,18 +2585,16 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
             if (row_idx, col_idx) not in layout:
                 raise Exception('No barcode crop mapped for this well')
 
-            well_crop = crop_barcode_from_layout(
+            crops = crop_barcode_variants_from_layout(
                 image_for_plate,
                 row_idx,
                 col_idx,
+                rows,
+                cols,
                 layout
             )
 
-        well_crop = well_crop.copy()
-        barcode = (
-            decode_crop_with_dynamsoft(well_crop)
-            or decode_well(well_crop)
-        )
+        barcode = decode_crop_variants(crops, label=f'{plate_id} {position}')
 
         if barcode:
             return {
@@ -1501,6 +2607,7 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
                 'barcode': barcode,
                 'sampleName': f'Sample {barcode}',
                 'sampleType': 'Unknown',
+                'decodeSource': 'crop-recovery',
             }
 
         return {
@@ -1531,12 +2638,100 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
         }
 
 
+def fast_retry_failed_well(image_for_plate, layout, fallback_contour,
+                           rows, cols, row_labels, plate_id, plate_index,
+                           row_idx, col_idx):
+    """
+    Short second pass for wells that failed the normal decode.
+
+    This stays bounded and reuses the current crop generator. It is meant to
+    catch occasional timing/crop-order misses without a slow full rescue pass.
+    """
+    position = f"{row_labels[row_idx]}{col_idx + 1}"
+
+    try:
+        if fallback_contour:
+            crops = crop_well_variants(
+                image_for_plate,
+                row_idx,
+                col_idx,
+                rows,
+                cols,
+                layout
+            )
+        else:
+            if (row_idx, col_idx) not in layout:
+                return None
+
+            crops = crop_barcode_variants_from_layout(
+                image_for_plate,
+                row_idx,
+                col_idx,
+                rows,
+                cols,
+                layout
+            )
+
+        started_at = time.monotonic()
+        crops = prioritize_decode_variants(crops)[:FAST_RETRY_MAX_CROPS]
+
+        for crop_idx, crop in enumerate(crops):
+            remaining = FAST_RETRY_TOTAL_BUDGET_SECONDS - (
+                time.monotonic() - started_at
+            )
+            if remaining <= 0:
+                break
+
+            barcode = decode_well(
+                crop,
+                label=f'{plate_id} {position} fast-retry crop {crop_idx}',
+                budget_seconds=min(
+                    FAST_RETRY_WELL_BUDGET_SECONDS,
+                    remaining
+                )
+            )
+            if barcode:
+                return {
+                    'plateId': plate_id,
+                    'plateIndex': plate_index,
+                    'position': position,
+                    'row': row_idx,
+                    'col': col_idx,
+                    'status': 'success',
+                    'barcode': barcode,
+                    'sampleName': f'Sample {barcode}',
+                    'sampleType': 'Unknown',
+                    'decodeSource': 'fast-retry',
+                }
+
+    except Exception as e:
+        print(f'[DEBUG] Fast retry error for {plate_id} {position}: {e}')
+
+    return None
+
+
+def replace_scan_result(results, plate_results_by_id, retry_result):
+    for idx, result in enumerate(results):
+        if (result.get('plateId') == retry_result.get('plateId')
+                and result.get('position') == retry_result.get('position')):
+            results[idx] = retry_result
+            break
+
+    plate_id = retry_result.get('plateId')
+    plate_results = plate_results_by_id.get(plate_id, [])
+    for idx, result in enumerate(plate_results):
+        if result.get('position') == retry_result.get('position'):
+            plate_results[idx] = retry_result
+            break
+
+
 def run_scan(rows, cols, row_labels, scanner_name=''):
     global scan_state
 
     total_wells = rows * cols
     results = []
     plates_output = []
+    duplicate_rejections = []
 
     try:
         print(f"[DEBUG] scanner_name received: '{scanner_name}'")
@@ -1547,7 +2742,7 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
             scan_state['message'] = 'Capturing image from scanner...'
 
             try:
-                image_path = capture_image(scanner_name)
+                image_path = capture_image(scanner_name, rows, cols)
                 print(f"[DEBUG] image_path = {image_path}")
 
                 scan_state['message'] = 'Image captured — detecting plates...'
@@ -1563,6 +2758,10 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
         else:
             print('[DEBUG] Skipped capture — running in demo mode')
+
+        if not image_path:
+            scan_state['demoMode'] = True
+            scan_state['message'] = 'Demo mode - generating sample scan data...'
 
         full_img = None
         plate_layouts = []
@@ -1584,16 +2783,23 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                 except Exception as copy_exc:
                     print(f'[DEBUG] Raw scan debug copy failed: {copy_exc}')
 
-                full_img = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+                full_img_raw = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
 
-                if full_img is None:
+                if full_img_raw is None:
                     raise Exception(
                         f'Could not load scanner image: {image_path}')
 
-                print(f'[DEBUG] full scan image shape: {full_img.shape}')
-                detection_img = normalize_plate_for_decoding(full_img)
-                scale_y = full_img.shape[0] / detection_img.shape[0]
-                scale_x = full_img.shape[1] / detection_img.shape[1]
+                print(f'[DEBUG] full scan image shape: {full_img_raw.shape}')
+                full_img_for_detection = normalize_full_image_for_detection(
+                    full_img_raw)
+                if full_img_for_detection is None:
+                    full_img_for_detection = full_img_raw
+
+                detection_img = normalize_plate_for_decoding(
+                    full_img_for_detection)
+                scale_y = full_img_raw.shape[0] / detection_img.shape[0]
+                scale_x = full_img_raw.shape[1] / detection_img.shape[1]
+                full_img = full_img_raw
                 print(
                     f'[DEBUG] detection image shape: {detection_img.shape}, '
                     f'scale back x={scale_x:.3f}, y={scale_y:.3f}'
@@ -1651,9 +2857,13 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
                     plate_np = prepare_plate(image_path, rows, cols)
                     plate_np = normalize_plate_for_decoding(plate_np)
+                    plate_np_for_layout = normalize_full_image_for_detection(
+                        plate_np)
+                    if plate_np_for_layout is None:
+                        plate_np_for_layout = plate_np
 
                     barcode_layout = detect_barcode_layout(
-                        plate_np,
+                        plate_np_for_layout,
                         rows,
                         cols
                     )
@@ -1698,6 +2908,7 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
             decode_workers = get_decode_worker_count(total_to_decode)
             plate_meta = []
             plate_results_by_id = {}
+            plate_decode_context_by_id = {}
             future_to_position = {}
 
             print(
@@ -1717,12 +2928,19 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                     image_for_plate = plate.get('image', full_img)
                     layout = plate.get('layout', {})
                     fallback_contour = plate.get('fallbackContour', False)
+                    predecoded_layout = None
 
                     plate_meta.append({
                         'plateId': plate_id,
                         'plateIndex': plate_index,
                     })
                     plate_results_by_id[plate_id] = []
+                    plate_decode_context_by_id[plate_id] = {
+                        'plateIndex': plate_index,
+                        'image': image_for_plate,
+                        'layout': layout,
+                        'fallbackContour': fallback_contour,
+                    }
 
                     for row_idx in range(rows):
                         for col_idx in range(cols):
@@ -1741,7 +2959,8 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                                 plate_id,
                                 plate_index,
                                 row_idx,
-                                col_idx
+                                col_idx,
+                                predecoded_layout
                             )
                             future_to_position[future] = (
                                 plate_id,
@@ -1789,6 +3008,63 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                         f'Decoded {completed_wells} of {total_to_decode} '
                         f'wells...'
                     )
+
+            if FAST_RETRY_ENABLED:
+                retry_candidates = [
+                    result for result in results
+                    if result.get('status') != 'success'
+                    and result.get('row') is not None
+                    and result.get('col') is not None
+                ][:FAST_RETRY_MAX_WELLS]
+
+                if retry_candidates:
+                    recovered_count = 0
+                    scan_state['message'] = (
+                        f'Fast retrying {len(retry_candidates)} missed '
+                        'well(s)...'
+                    )
+                    print(
+                        f'[DEBUG] Fast retrying {len(retry_candidates)} '
+                        'failed well(s)'
+                    )
+
+                    for candidate in retry_candidates:
+                        plate_id = candidate.get('plateId')
+                        context = plate_decode_context_by_id.get(plate_id)
+                        if not context:
+                            continue
+
+                        retry_result = fast_retry_failed_well(
+                            context['image'],
+                            context['layout'],
+                            context['fallbackContour'],
+                            rows,
+                            cols,
+                            row_labels,
+                            plate_id,
+                            context['plateIndex'],
+                            candidate['row'],
+                            candidate['col'],
+                        )
+
+                        if retry_result:
+                            replace_scan_result(
+                                results,
+                                plate_results_by_id,
+                                retry_result
+                            )
+                            recovered_count += 1
+
+                    if recovered_count:
+                        print(
+                            f'[DEBUG] Fast retry recovered '
+                            f'{recovered_count} well(s)'
+                        )
+                        scan_state['results'] = results
+
+            duplicate_rejections = reject_duplicate_barcodes(results)
+            if duplicate_rejections:
+                scan_state['results'] = results
 
             for plate in plate_meta:
                 plate_id = plate['plateId']
@@ -1918,9 +3194,29 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
             f'barcodes read across {len(plates_output)} plate(s).'
         )
 
+        if scan_state.get('demoMode'):
+            scan_state['message'] = (
+                f'Demo scan complete. Generated {len(results)} sample wells; '
+                'these are not scanner results.'
+            )
+
         if use_barcode_first:
             scan_state['message'] += (
                 ' Detection mode: barcode-first multi-plate.'
+            )
+
+        if duplicate_rejections:
+            scan_state['message'] += (
+                f' Rejected {len(duplicate_rejections)} duplicate read(s).'
+            )
+
+        capture_quality = scan_state.get('captureQuality') or {}
+        sharpness = capture_quality.get('sharpness')
+        if (sharpness is not None
+                and sharpness < SCAN_QUALITY_SHARPNESS_WARNING):
+            scan_state['message'] += (
+                ' Scan quality warning: barcode sharpness was low; '
+                'rescanning may improve unread wells.'
             )
 
     except Exception as e:
@@ -1930,33 +3226,6 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
 # ── Export endpoints ───────────────────────────────────────────────────────────
 # ── Solid/export helpers ──────────────────────────────────────────────────────
-def upload_file_to_solid(file_url, content, content_type, access_token=None):
-    """
-    Upload or overwrite one file in a Solid Pod using HTTP PUT.
-
-    Important:
-    - This simple version is best for early testing.
-    - For private Pods, you may need Solid-OIDC/DPoP authentication.
-    - access_token is included here as a placeholder for authenticated uploads.
-    """
-    headers = {
-        "Content-Type": content_type,
-    }
-
-    if access_token:
-        headers["Authorization"] = f"Bearer {access_token}"
-
-    response = requests.put(
-        file_url,
-        data=content.encode("utf-8") if isinstance(content, str) else content,
-        headers=headers,
-        timeout=20,
-    )
-
-    response.raise_for_status()
-    return file_url
-
-
 def safe_filename(name):
     """
     Convert a project or plate name into a safe filename.
@@ -2028,22 +3297,6 @@ def scan_result_to_json(project, results, scanner_name=None):
     return build_scan_result(project, results, scanner_name=scanner_name)
 
 
-def build_scan_metadata(project, scanner_name, csv_url=None, json_url=None):
-    """
-    Create a small metadata object for traceability.
-    This is useful for Solid, PyLabRobot, BioBank, or future integrations.
-    """
-    return {
-        "project": project,
-        "scanner": scanner_name,
-        "createdAt": datetime.utcnow().isoformat() + "Z",
-        "csvFileUrl": csv_url,
-        "jsonFileUrl": json_url,
-        "system": "Flatbed 96-well plate scanner",
-        "storageLayer": "Solid Pod",
-    }
-
-
 @app.route('/api/export/csv', methods=['POST'])
 def export_csv():
     data = request.json
@@ -2070,114 +3323,178 @@ def export_json():
     return jsonify(output)
 
 
-@app.route('/api/solid/upload', methods=['POST'])
-def upload_scan_to_solid():
-    data = request.json
+def get_scan_dpi_list():
+    configured = os.environ.get('LABSCAN_DPI_LIST', SCAN_DPI_LIST_DEFAULT)
+    dpis = []
 
-    results = data.get('results', [])
-    project = data.get('projectName', 'scan')
-    scanner_name = data.get('scanner', None)
-    solid_container_url = data.get('solidContainerUrl', '').strip()
-    access_token = data.get('accessToken', None)
+    for part in configured.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            dpi = int(part)
+        except ValueError:
+            print(f'[DEBUG] Ignoring invalid scan DPI value: {part}')
+            continue
+        if dpi < 100 or dpi > 2400:
+            print(f'[DEBUG] Ignoring out-of-range scan DPI value: {dpi}')
+            continue
+        if dpi not in dpis:
+            dpis.append(dpi)
 
-    if not results:
-        return jsonify({
-            "success": False,
-            "error": "No scan results were provided."
-        }), 400
+    return dpis or [600]
 
-    if not solid_container_url:
-        return jsonify({
-            "success": False,
-            "error": "No Solid container URL was provided."
-        }), 400
 
-    if not solid_container_url.endswith("/"):
-        solid_container_url += "/"
+def score_scan_image_quality(image_path, rows, cols):
+    """
+    Rank a captured scan before decoding. A good scan has about rows*cols
+    barcode-like square candidates and crisp high-frequency detail inside them.
+    This lets different scanners settle on their best DPI automatically.
+    """
+    import cv2
+    import numpy as np
 
-    base_name = safe_filename(project)
+    image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        return {
+            'score': -1.0,
+            'candidateCount': 0,
+            'sharpness': 0.0,
+            'shape': None,
+        }
 
-    csv_filename = f"{base_name}_results.csv"
-    json_filename = f"{base_name}_results.json"
-    metadata_filename = f"{base_name}_metadata.json"
+    target = rows * cols
+    corrected = normalize_full_image_for_detection(image)
+    if corrected is None:
+        corrected = image
 
-    csv_url = solid_container_url + quote(csv_filename)
-    json_url = solid_container_url + quote(json_filename)
-    metadata_url = solid_container_url + quote(metadata_filename)
+    detection_img = normalize_plate_for_decoding(corrected)
+    candidates = detect_barcode_candidates_global(detection_img, rows, cols)
+    candidate_count = len(candidates)
 
-    csv_content = scan_result_to_csv(results)
+    count_score = max(0.0, 1.0 - abs(candidate_count - target) / target)
+    coverage_score = min(candidate_count, target) / target
 
-    json_object = scan_result_to_json(
-        project,
-        results,
-        scanner_name=scanner_name
+    sharpness_values = []
+    for candidate in sorted(candidates, key=lambda item: item['score'],
+                            reverse=True)[:target]:
+        x, y, w, h = candidate['rect']
+        pad = max(2, int(max(w, h) * 0.15))
+        x1, y1, x2, y2 = clamp_rect(
+            x - pad,
+            y - pad,
+            x + w + pad,
+            y + h + pad,
+            detection_img.shape[1],
+            detection_img.shape[0],
+        )
+        crop = detection_img[y1:y2, x1:x2]
+        if crop.size:
+            sharpness_values.append(float(cv2.Laplacian(
+                crop, cv2.CV_64F).var()))
+
+    sharpness = float(np.median(sharpness_values)) if sharpness_values else 0.0
+    # Do not fully cap sharpness. When two DPIs both find all 96 candidates,
+    # the sharper scan should win instead of whichever one was captured first.
+    sharpness_score = min(2.5, sharpness / 4500.0)
+    score = (coverage_score * 3.0) + (count_score * 2.0) + sharpness_score
+
+    return {
+        'score': float(score),
+        'candidateCount': int(candidate_count),
+        'targetCandidateCount': int(target),
+        'sharpness': float(sharpness),
+        'shape': tuple(int(v) for v in image.shape[:2]),
+    }
+
+
+def select_best_capture(captures, rows, cols):
+    scored = []
+
+    for capture in captures:
+        quality = score_scan_image_quality(capture['path'], rows, cols)
+        capture = dict(capture)
+        capture['quality'] = quality
+        scored.append(capture)
+        print(
+            f"[DEBUG] capture dpi={capture.get('dpi')} "
+            f"score={quality['score']:.3f} "
+            f"candidates={quality['candidateCount']} "
+            f"sharpness={quality['sharpness']:.1f} "
+            f"shape={quality['shape']}"
+        )
+
+    if not scored:
+        raise Exception('No scanner captures were produced')
+
+    def capture_rank(capture):
+        quality = capture['quality']
+        target = quality.get('targetCandidateCount', rows * cols)
+        candidate_count = quality.get('candidateCount', 0)
+        candidate_error = abs(candidate_count - target)
+        return (
+            quality['score'],
+            -candidate_error,
+            min(candidate_count, target),
+            quality['sharpness'],
+            capture.get('dpi') or 0,
+        )
+
+    best = max(scored, key=capture_rank)
+    print(
+        f"[DEBUG] selected capture dpi={best.get('dpi')} "
+        f"score={best['quality']['score']:.3f} "
+        f"candidates={best['quality']['candidateCount']} "
+        f"sharpness={best['quality']['sharpness']:.1f}"
     )
-    json_content = json.dumps(json_object, indent=2)
-
-    try:
-        uploaded_csv_url = upload_file_to_solid(
-            csv_url,
-            csv_content,
-            "text/csv",
-            access_token=access_token
-        )
-
-        uploaded_json_url = upload_file_to_solid(
-            json_url,
-            json_content,
-            "application/json",
-            access_token=access_token
-        )
-
-        metadata = build_scan_metadata(
-            project=project,
-            scanner_name=scanner_name,
-            csv_url=uploaded_csv_url,
-            json_url=uploaded_json_url
-        )
-
-        uploaded_metadata_url = upload_file_to_solid(
-            metadata_url,
-            json.dumps(metadata, indent=2),
-            "application/json",
-            access_token=access_token
-        )
-
-        return jsonify({
-            "success": True,
-            "message": "Scan results uploaded to Solid Pod.",
-            "files": {
-                "csv": uploaded_csv_url,
-                "json": uploaded_json_url,
-                "metadata": uploaded_metadata_url,
-            }
-        })
-
-    except requests.exceptions.RequestException as exc:
-        return jsonify({
-            "success": False,
-            "error": f"Solid upload failed: {str(exc)}"
-        }), 500
+    return best
 
 
-# ── WIA scanner capture ────────────────────────────────────────────────────────
-
-def capture_image(scanner_name):
+def capture_image(scanner_name, rows=8, cols=12):
     errors = []
     driver, _, device_name = scanner_name.partition(': ')
+    dpis = get_scan_dpi_list()
+
+    def capture_with_driver(capture_fn, name):
+        captures = []
+        for dpi in dpis:
+            try:
+                scan_state['message'] = f'Capturing image at {dpi} DPI...'
+                path = capture_fn(name, dpi=dpi)
+                captures.append({'dpi': dpi, 'path': path})
+            except Exception as exc:
+                errors.append(f'{capture_fn.__name__} {dpi} DPI: {exc}')
+                print(
+                    f'[DEBUG] Capture failed at {dpi} DPI via '
+                    f'{capture_fn.__name__}: {exc}'
+                )
+        if captures:
+            selected = select_best_capture(captures, rows, cols)
+            scan_state['captureDpi'] = selected.get('dpi')
+            scan_state['captureQuality'] = selected.get('quality')
+            return selected['path']
+        return None
 
     if driver == 'WIA' and device_name:
-        return capture_image_wia(device_name)
+        result = capture_with_driver(capture_image_wia, device_name)
+        if result:
+            return result
     if driver == 'TWAIN' and device_name:
-        return capture_image_twain(device_name)
+        result = capture_with_driver(capture_image_twain, device_name)
+        if result:
+            return result
 
     try:
-        return capture_image_wia(scanner_name)
+        result = capture_with_driver(capture_image_wia, scanner_name)
+        if result:
+            return result
     except Exception as exc:
         errors.append(f'WIA: {exc}')
 
     try:
-        return capture_image_twain(scanner_name)
+        result = capture_with_driver(capture_image_twain, scanner_name)
+        if result:
+            return result
     except Exception as exc:
         errors.append(f'TWAIN: {exc}')
 
@@ -2191,7 +3508,7 @@ def configure_twain_flatbed_source(source, dpi=600):
     Goal:
     - grayscale
     - 8-bit
-    - 600 DPI
+    - requested DPI
     - no auto crop/rotate/deskew
     - attempt full-bed scan frame when supported
     """
@@ -2254,6 +3571,27 @@ def configure_twain_flatbed_source(source, dpi=600):
         if cap is not None:
             try_set(cap, cap_type, value, label)
 
+    neutral_image_settings = [
+        ('automatic brightness',
+         getattr(constants, 'ICAP_AUTOBRIGHT', None),
+         constants.TWTY_BOOL,
+         False),
+
+        ('brightness',
+         getattr(constants, 'ICAP_BRIGHTNESS', None),
+         constants.TWTY_FIX32,
+         0),
+
+        ('contrast',
+         getattr(constants, 'ICAP_CONTRAST', None),
+         constants.TWTY_FIX32,
+         0),
+    ]
+
+    for label, cap, cap_type, value in neutral_image_settings:
+        if cap is not None:
+            try_set(cap, cap_type, value, label)
+
     # Best-effort explicit full-bed frame.
     # Many Python TWAIN wrappers/drivers do not expose this consistently,
     # so this part is intentionally defensive.
@@ -2278,7 +3616,7 @@ def configure_twain_flatbed_source(source, dpi=600):
         print(f'[DEBUG] TWAIN image layout not applied: {exc}')
 
 
-def capture_image_twain(scanner_name):
+def capture_image_twain(scanner_name, dpi=600):
     import twain
     from twain.lowlevel import constants
 
@@ -2297,10 +3635,10 @@ def capture_image_twain(scanner_name):
         if source is None:
             raise Exception(f'TWAIN scanner not found: {scanner_name}')
 
-        configure_twain_flatbed_source(source, dpi=600)
+        configure_twain_flatbed_source(source, dpi=dpi)
 
         output_path = os.path.join(
-            tempfile.gettempdir(), 'labscan_plate_twain.bmp')
+            tempfile.gettempdir(), f'labscan_plate_twain_{dpi}dpi.bmp')
         if os.path.exists(output_path):
             os.remove(output_path)
 
@@ -2329,7 +3667,7 @@ def capture_image_twain(scanner_name):
             pass
 
 
-def capture_image_wia(scanner_name):
+def capture_image_wia(scanner_name, dpi=600):
     import win32com.client
     import pythoncom
 
@@ -2349,12 +3687,13 @@ def capture_image_wia(scanner_name):
 
         item = device.Items(1)
 
-        configure_wia_flatbed_item(item)
+        configure_wia_flatbed_item(item, dpi=dpi)
 
         wia_format = "{B96B3CAB-0728-11D3-9D7B-0000F81EF32E}"  # BMP
         image = item.Transfer(wia_format)
 
-        output_path = os.path.join(tempfile.gettempdir(), 'labscan_plate.bmp')
+        output_path = os.path.join(
+            tempfile.gettempdir(), f'labscan_plate_{dpi}dpi.bmp')
         if os.path.exists(output_path):
             os.remove(output_path)
 
@@ -2373,6 +3712,11 @@ WIA_X_POSITION = 6149
 WIA_Y_POSITION = 6150
 WIA_X_EXTENT = 6151
 WIA_Y_EXTENT = 6152
+WIA_DATA_TYPE = 4103
+WIA_BITS_PER_PIXEL = 4104
+WIA_BRIGHTNESS = 6154
+WIA_CONTRAST = 6155
+WIA_DATA_GRAYSCALE = 2
 WIA_FULL_BED_INCHES = (8.5, 11.7)
 
 
@@ -2383,6 +3727,25 @@ def get_wia_property(item, prop_id=None, prop_name=None):
         if prop_name and prop_name.lower() in prop.Name.lower():
             return prop
     return None
+
+
+def log_wia_properties(item):
+    if os.environ.get('LABSCAN_LOG_WIA_PROPERTIES', '1').strip().lower() in (
+            '0', 'false', 'no'):
+        return
+
+    try:
+        print('[DEBUG] WIA item properties:')
+        for prop in item.Properties:
+            try:
+                value = prop.Value
+            except Exception:
+                value = '<unreadable>'
+            print(
+                f'[DEBUG]   {prop.PropertyID}: {prop.Name} = {value}'
+            )
+    except Exception as exc:
+        print(f'[DEBUG] Could not list WIA properties: {exc}')
 
 
 def set_wia_property(item, prop_id, value, label):
@@ -2406,6 +3769,79 @@ def set_wia_property(item, prop_id, value, label):
         return None
 
 
+def set_wia_property_by_name(item, name_fragments, value, label):
+    fragments = tuple(fragment.lower() for fragment in name_fragments)
+    applied = []
+
+    for prop in item.Properties:
+        prop_name = str(getattr(prop, 'Name', '')).lower()
+        if not any(fragment in prop_name for fragment in fragments):
+            continue
+
+        try:
+            original = prop.Value
+            target = value
+            min_value = getattr(prop, 'SubTypeMin', None)
+            max_value = getattr(prop, 'SubTypeMax', None)
+            if isinstance(target, (int, float)):
+                if min_value is not None:
+                    target = max(target, min_value)
+                if max_value is not None and max_value > 0:
+                    target = min(target, max_value)
+                target = int(target)
+
+            prop.Value = target
+            applied.append((prop.PropertyID, prop.Name, original, prop.Value))
+            print(
+                f'[DEBUG] WIA {label} set by name: '
+                f'{prop.PropertyID} {prop.Name} {original!r}->{prop.Value!r}'
+            )
+        except Exception as exc:
+            print(
+                f'[DEBUG] WIA {label} not applied by name to '
+                f'{getattr(prop, "Name", "<unknown>")}: {exc}'
+            )
+
+    if not applied:
+        print(f'[DEBUG] WIA no named properties matched for {label}')
+    return applied
+
+
+def disable_wia_auto_enhancements(item):
+    """
+    WIA drivers expose enhancement controls inconsistently. Standard properties
+    cover resolution/bit depth/brightness/contrast; this best-effort pass catches
+    vendor-specific names like "Auto Deskew", "Sharpen", or "Descreen".
+    """
+    zero_names = (
+        'auto',
+        'deskew',
+        'skew',
+        'rotate',
+        'crop',
+        'border',
+        'detect',
+        'enhance',
+        'enhancement',
+        'sharpen',
+        'sharpness',
+        'descreen',
+        'moire',
+        'filter',
+        'background',
+        'threshold',
+        'exposure',
+        'gamma',
+    )
+    for fragment in zero_names:
+        set_wia_property_by_name(
+            item,
+            (fragment,),
+            0,
+            f'disable {fragment}',
+        )
+
+
 def configure_wia_flatbed_item(item, dpi=600):
     """
     Configure WIA scanner for full-bed flatbed capture.
@@ -2413,6 +3849,8 @@ def configure_wia_flatbed_item(item, dpi=600):
     This version avoids hardcoding one scanner size.
     It uses the scanner driver's maximum supported extent when available.
     """
+    log_wia_properties(item)
+
     x_dpi = set_wia_property(
         item,
         WIA_X_RESOLUTION,
@@ -2429,6 +3867,12 @@ def configure_wia_flatbed_item(item, dpi=600):
 
     x_dpi = x_dpi or dpi
     y_dpi = y_dpi or dpi
+
+    set_wia_property(item, WIA_DATA_TYPE, WIA_DATA_GRAYSCALE, 'data type')
+    set_wia_property(item, WIA_BITS_PER_PIXEL, 8, 'bits per pixel')
+    set_wia_property(item, WIA_BRIGHTNESS, 0, 'brightness')
+    set_wia_property(item, WIA_CONTRAST, 0, 'contrast')
+    disable_wia_auto_enhancements(item)
 
     set_wia_property(item, WIA_X_POSITION, 0, 'x position')
     set_wia_property(item, WIA_Y_POSITION, 0, 'y position')
@@ -2459,5 +3903,20 @@ def configure_wia_flatbed_item(item, dpi=600):
         set_wia_property(item, WIA_Y_EXTENT, target_y, 'y extent')
 
 
+@app.route('/<path:path>')
+def serve_frontend(path):
+    if path.startswith('api/'):
+        return jsonify({'error': 'Not found'}), 404
+
+    requested_file = FRONTEND_DIST_DIR / path
+    if requested_file.exists() and requested_file.is_file():
+        return send_from_directory(FRONTEND_DIST_DIR, path)
+
+    if (FRONTEND_DIST_DIR / 'index.html').exists():
+        return send_from_directory(FRONTEND_DIST_DIR, 'index.html')
+
+    return jsonify({"app": "LabScan", "status": "running"}), 404
+
+
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    app.run(host='127.0.0.1', port=5000, debug=False)

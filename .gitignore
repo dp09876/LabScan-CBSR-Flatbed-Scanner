@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Frontend
+node_modules/
+dist/
+dist-ssr/
+.vite/
+.vite-temp/
+*.local
+
+# Logs and generated output
+*.log
+logs/
+
+# Local agent/editor files
+.agents/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

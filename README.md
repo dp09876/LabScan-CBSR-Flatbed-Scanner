@@ -1,1 +1,87 @@
-# Flatbed-Scanner
+# LabScan
+
+LabScan is a prototype flatbed plate scanner app for reading 2D barcodes from well plates, previewing scan results, exporting CSV/JSON files, and optionally saving exports to a Solid Pod.
+
+## Status
+
+This project is still in trial/prototype mode. It includes an explicit demo scanner path so the app can be showcased without scanner hardware. Demo output is sample data and should not be treated as lab scan data.
+
+## Supported Platform
+
+- Windows is the primary target for packaging because scanner capture uses WIA/TWAIN APIs.
+- The React frontend can run anywhere Vite supports, but real scanner capture depends on the backend and Windows scanner drivers.
+
+## Requirements
+
+- Node.js and npm
+- Python 3.14+
+- A Windows-compatible flatbed scanner for real scans
+- Optional: a Solid Pod account for cloud export
+
+## Backend Setup
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python app.py
+```
+
+The backend runs on `http://127.0.0.1:5000` by default.
+
+## Frontend Setup
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+For a production frontend build:
+
+```powershell
+cd frontend
+npm run build
+```
+
+## Environment Variables
+
+Copy `.env.example` to your local environment file and adjust values as needed.
+
+- `VITE_API_BASE_URL`: frontend API target, default `http://127.0.0.1:5000`
+- `LABSCAN_DPI_LIST`: comma-separated scan DPIs to try before decoding,
+  default `600`. Use `300,600` or `300,600,1200` for a slower but broader
+  scanner test.
+
+## Barcode Decoding
+
+LabScan uses the free `pylibdmtx` Data Matrix decoder.
+
+## Solid Pod Export
+
+Solid upload is handled in the frontend through Inrupt browser authentication. The backend Solid upload placeholder route has been removed so there is one clear upload path.
+
+## Packaging Notes
+
+Do not include generated or local-only files in release ZIPs:
+
+- `frontend/node_modules/`
+- `frontend/dist/`
+- `backend/__pycache__/`
+- `*.pyc`
+- `*.log`
+- `.env`
+- `.agents/`
+
+Recommended packaging direction for the current stage:
+
+- Windows first
+- Flask backend packaged with PyInstaller
+- pywebview or Electron/Tauri wrapper for a desktop shell
+
+## Troubleshooting
+
+- If no scanner is detected, LabScan will offer a demo scanner for presentations and testing.
+- If real scans fail, check scanner drivers, WIA/TWAIN availability, backend logs, and whether the scanner is already in use.
+- If Solid login or upload fails, verify the Solid issuer URL and that the target Pod folder is writable.
