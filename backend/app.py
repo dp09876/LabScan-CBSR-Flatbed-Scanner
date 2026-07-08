@@ -14,6 +14,8 @@ from pathlib import Path
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
+from scanner_profiles import get_default_scan_dpis
+
 
 def get_frontend_dist_dir():
     if getattr(sys, 'frozen', False):
@@ -2023,6 +2025,219 @@ def sample_mean_near_point(image_np, cx, cy, size):
     return mean_value + bright_fraction * 40
 
 
+def normalize_vector(vector):
+    import numpy as np
+
+    norm = float(np.linalg.norm(vector))
+    if norm <= 1e-6:
+        return None
+    return vector / norm
+
+
+def extract_oriented_corner_patch(image_np, layout, corner_name,
+                                  required_corners, rows, cols):
+    """
+    Return a normalized view of a physical plate corner.
+
+    The patch is oriented so the physical outside corner is at top-left and
+    the grid interior extends right/down. This makes the molded A1 diagonal
+    marker appear in the same place regardless of how the plate is rotated on
+    the scanner bed.
+    """
+    import cv2
+    import numpy as np
+
+    tl = np.array(get_rect_center(layout[(0, 0)]), dtype=np.float32)
+    tr = np.array(get_rect_center(layout[(0, cols - 1)]), dtype=np.float32)
+    bl = np.array(get_rect_center(layout[(rows - 1, 0)]), dtype=np.float32)
+
+    col_axis = normalize_vector(tr - tl)
+    row_axis = normalize_vector(bl - tl)
+
+    if col_axis is None or row_axis is None:
+        return None
+
+    corner_center = np.array(
+        get_rect_center(layout[required_corners[corner_name]]),
+        dtype=np.float32
+    )
+
+    if corner_name == 'TL':
+        inward_x, inward_y = col_axis, row_axis
+    elif corner_name == 'TR':
+        inward_x, inward_y = -col_axis, row_axis
+    elif corner_name == 'BL':
+        inward_x, inward_y = col_axis, -row_axis
+    else:
+        inward_x, inward_y = -col_axis, -row_axis
+
+    spacing = estimate_median_layout_spacing(layout, rows, cols)
+    patch_size = 640
+    local_min = -2.8 * spacing
+    local_max = 2.8 * spacing
+    step = (local_max - local_min) / patch_size
+    source_origin = corner_center + local_min * inward_x + local_min * inward_y
+
+    transform = np.array(
+        [
+            [
+                inward_x[0] * step,
+                inward_y[0] * step,
+                source_origin[0],
+            ],
+            [
+                inward_x[1] * step,
+                inward_y[1] * step,
+                source_origin[1],
+            ],
+        ],
+        dtype=np.float32
+    )
+
+    return cv2.warpAffine(
+        image_np,
+        transform,
+        (patch_size, patch_size),
+        flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE
+    )
+
+
+def sample_line_stats(image_np, x1, y1, x2, y2):
+    import numpy as np
+
+    length = float(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5)
+    if length <= 1:
+        return 255.0, 0.0
+
+    sample_count = max(10, int(length))
+    xs = np.linspace(x1, x2, sample_count)
+    ys = np.linspace(y1, y2, sample_count)
+    normal_x = -(y2 - y1) / length
+    normal_y = (x2 - x1) / length
+
+    def values(offset):
+        xi = np.clip(
+            (xs + normal_x * offset).astype(np.int32),
+            0,
+            image_np.shape[1] - 1
+        )
+        yi = np.clip(
+            (ys + normal_y * offset).astype(np.int32),
+            0,
+            image_np.shape[0] - 1
+        )
+        return image_np[yi, xi].astype(float)
+
+    center = values(0)
+    side_a = values(10)
+    side_b = values(-10)
+    far_a = values(22)
+    far_b = values(-22)
+    contrast = max(
+        abs(float(side_a.mean()) - float(side_b.mean())),
+        abs(float(far_a.mean()) - float(far_b.mean()))
+    )
+
+    return float(center.mean()), float(contrast)
+
+
+def score_a1_corner_marker(corner_patch):
+    """
+    Score the molded diagonal A1 marker in a normalized corner patch.
+
+    The marker is a solid dark negative-slope diagonal in a specific band of
+    the corner pocket. Barcode texture and ordinary wall shadows are rejected
+    by location, line direction, and contrast across the line.
+    """
+    import cv2
+    import numpy as np
+
+    if corner_patch is None or corner_patch.size == 0:
+        return 0.0, []
+
+    roi = corner_patch[80:360, 60:340]
+    if roi.size == 0:
+        return 0.0, []
+
+    enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(6, 6)).apply(roi)
+    blurred = cv2.GaussianBlur(enhanced, (3, 3), 0)
+    edges = cv2.Canny(blurred, 12, 45)
+    lines = cv2.HoughLinesP(
+        edges,
+        1,
+        np.pi / 180,
+        threshold=18,
+        minLineLength=45,
+        maxLineGap=16
+    )
+
+    best_score = 0.0
+    scored_lines = []
+
+    if lines is None:
+        return best_score, scored_lines
+
+    for line in lines[:, 0, :]:
+        x1, y1, x2, y2 = [float(value) for value in line]
+        dx = x2 - x1
+        dy = y2 - y1
+
+        if abs(dx) < 1:
+            continue
+
+        slope = dy / dx
+        length = float((dx ** 2 + dy ** 2) ** 0.5)
+        angle = abs(float(np.degrees(np.arctan2(dy, dx))))
+        angle = min(angle, 180.0 - angle)
+        mid_x = (x1 + x2) / 2
+        mid_y = (y1 + y2) / 2
+        diagonal_band = mid_x + mid_y
+
+        if not (
+            slope < -0.35
+            and 25 <= angle <= 65
+            and 115 <= mid_x <= 230
+            and 125 <= mid_y <= 235
+            and 285 <= diagonal_band <= 385
+        ):
+            continue
+
+        line_mean, line_contrast = sample_line_stats(
+            roi,
+            int(x1),
+            int(y1),
+            int(x2),
+            int(y2)
+        )
+        score = (
+            length
+            * max(0.0, line_contrast - 8.0)
+            / 40.0
+            * (1.2 if line_mean < 45 else 0.8)
+        )
+
+        if score > best_score:
+            best_score = float(score)
+
+        scored_lines.append({
+            'score': float(score),
+            'length': float(length),
+            'mean': float(line_mean),
+            'contrast': float(line_contrast),
+            'midpoint': (float(mid_x), float(mid_y)),
+            'band': float(diagonal_band),
+        })
+
+    scored_lines = sorted(
+        scored_lines,
+        key=lambda item: item['score'],
+        reverse=True
+    )[:5]
+
+    return best_score, scored_lines
+
+
 def detect_a1_corner_from_notch(image_np, layout, rows, cols):
     """
     Detect which corner of the detected barcode grid is A1 by looking for
@@ -2053,6 +2268,39 @@ def detect_a1_corner_from_notch(image_np, layout, rows, cols):
 
     grid_center = all_centers.mean(axis=0)
     spacing = estimate_median_layout_spacing(layout, rows, cols)
+
+    marker_scores = {}
+    marker_details = {}
+    for corner_name in required_corners:
+        patch = extract_oriented_corner_patch(
+            image_np,
+            layout,
+            corner_name,
+            required_corners,
+            rows,
+            cols
+        )
+        score, details = score_a1_corner_marker(patch)
+        marker_scores[corner_name] = float(score)
+        marker_details[corner_name] = details
+
+    marker_values = sorted(marker_scores.values(), reverse=True)
+    marker_margin = (
+        marker_values[0] - marker_values[1]
+        if len(marker_values) >= 2
+        else marker_values[0] if marker_values else 0
+    )
+    marker_corner = max(marker_scores, key=marker_scores.get)
+
+    print(f'[DEBUG] A1 corner marker scores: {marker_scores}')
+    print(f'[DEBUG] A1 corner marker details: {marker_details}')
+
+    if marker_scores[marker_corner] >= 35 and marker_margin >= 10:
+        print(
+            f'[DEBUG] A1 marker detected at: {marker_corner} '
+            f'(margin={marker_margin:.2f})'
+        )
+        return marker_corner
 
     scores = {}
     score_details = {}
@@ -2101,7 +2349,7 @@ def detect_a1_corner_from_notch(image_np, layout, rows, cols):
 
     print(f'[DEBUG] A1 notch corner scores: {scores}')
     print(f'[DEBUG] A1 notch top sample scores: {score_details}')
-    print(f'[DEBUG] A1 notch detected at: {a1_corner}')
+    print(f'[DEBUG] A1 notch fallback detected at: {a1_corner}')
 
     return a1_corner
 
@@ -3323,11 +3571,10 @@ def export_json():
     return jsonify(output)
 
 
-def get_scan_dpi_list():
-    configured = os.environ.get('LABSCAN_DPI_LIST', SCAN_DPI_LIST_DEFAULT)
+def parse_scan_dpi_list(configured):
     dpis = []
 
-    for part in configured.split(','):
+    for part in str(configured or '').split(','):
         part = part.strip()
         if not part:
             continue
@@ -3342,7 +3589,17 @@ def get_scan_dpi_list():
         if dpi not in dpis:
             dpis.append(dpi)
 
-    return dpis or [600]
+    return dpis
+
+
+def get_scan_dpi_list(scanner_name=None):
+    configured = os.environ.get('LABSCAN_DPI_LIST')
+
+    if configured:
+        dpis = parse_scan_dpi_list(configured)
+        return dpis or parse_scan_dpi_list(SCAN_DPI_LIST_DEFAULT)
+
+    return get_default_scan_dpis(scanner_name)
 
 
 def score_scan_image_quality(image_path, rows, cols):
@@ -3453,7 +3710,8 @@ def select_best_capture(captures, rows, cols):
 def capture_image(scanner_name, rows=8, cols=12):
     errors = []
     driver, _, device_name = scanner_name.partition(': ')
-    dpis = get_scan_dpi_list()
+    dpis = get_scan_dpi_list(scanner_name)
+    print(f"[DEBUG] scan DPI list for '{scanner_name}': {dpis}")
 
     def capture_with_driver(capture_fn, name):
         captures = []
