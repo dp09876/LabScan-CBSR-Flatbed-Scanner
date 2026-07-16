@@ -12,4 +12,4 @@ opencv-python>=4.8
 Pillow>=10.0
 pylibdmtx>=0.1.10
 pywin32; platform_system == "Windows"
-twain; platform_system == "Windows"
+pytwain==2.3.0; platform_system == "Windows"

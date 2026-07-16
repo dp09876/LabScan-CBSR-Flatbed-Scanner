@@ -52,7 +52,7 @@ Copy `.env.example` to your local environment file and adjust values as needed.
 - `VITE_API_BASE_URL`: frontend API target, default `http://127.0.0.1:5000`
 - `LABSCAN_DPI_LIST`: comma-separated scan DPIs to try before decoding.
   When unset, scanner profiles choose the DPI: EPSON V39 uses `300`; other
-  scanners use `400`. Use `300,400` or `300,400,600` for a slower but broader
+  scanners use `300`. Use `300,400` or `300,400,600` for a slower but broader
   scanner test.
 
 ## Barcode Decoding

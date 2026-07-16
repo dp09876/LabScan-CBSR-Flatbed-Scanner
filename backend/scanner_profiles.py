@@ -1,7 +1,7 @@
 import re
 
 
-DEFAULT_SCAN_DPI_LIST = [400]
+DEFAULT_SCAN_DPI_LIST = [300]
 
 SCANNER_PROFILES = [
     {

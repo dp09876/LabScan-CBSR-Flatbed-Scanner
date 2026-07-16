@@ -4,6 +4,7 @@ import threading
 import os
 import tempfile
 import csv
+import json
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -264,14 +265,14 @@ FAST_RETRY_MAX_CROPS = int(os.environ.get(
 FAST_RETRY_WELL_BUDGET_SECONDS = float(os.environ.get(
     'LABSCAN_FAST_RETRY_WELL_BUDGET_SECONDS', '4.0'))
 FAST_RETRY_TOTAL_BUDGET_SECONDS = float(os.environ.get(
-    'LABSCAN_FAST_RETRY_TOTAL_BUDGET_SECONDS', '15'))
+    'LABSCAN_FAST_RETRY_TOTAL_BUDGET_SECONDS', '4'))
 DECODE_TIMING_ENABLED = os.environ.get(
     'LABSCAN_DEBUG_TIMING', '1').strip().lower() not in ('0', 'false', 'no')
 DECODE_SLOW_LOG_SECONDS = float(
     os.environ.get('LABSCAN_SLOW_DECODE_LOG_SECONDS', '0.75'))
 BARCODE_TEXT_PATTERN = os.environ.get(
     'LABSCAN_BARCODE_PATTERN', r'[A-Z]{4}\d{6}')
-SCAN_DPI_LIST_DEFAULT = '400'
+SCAN_DPI_LIST_DEFAULT = '300'
 SCAN_QUALITY_SHARPNESS_WARNING = float(
     os.environ.get('LABSCAN_SHARPNESS_WARNING_THRESHOLD', '1800'))
 ALLOW_DUPLICATE_BARCODES = os.environ.get(
@@ -656,7 +657,8 @@ def is_plausible_barcode_text(text):
     return re.fullmatch(BARCODE_TEXT_PATTERN, text) is not None
 
 
-def decode_well(well_gray_np, label=None, budget_seconds=None):
+def decode_well(well_gray_np, label=None, budget_seconds=None,
+                diagnostics=None):
     """
     Decode a single well image (grayscale numpy array).
     Mirrors dmscanlib's two-attempt strategy:
@@ -670,6 +672,9 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
     import cv2
 
     started_at = time.monotonic()
+    if diagnostics is not None:
+        diagnostics.setdefault('attempts', 0)
+        diagnostics.setdefault('rejectedTexts', [])
     budget_seconds = (
         DECODE_WELL_BUDGET_SECONDS
         if budget_seconds is None
@@ -678,6 +683,8 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
 
     well_gray_np = normalize_decode_input(well_gray_np)
     if well_gray_np is None:
+        if diagnostics is not None:
+            diagnostics['reason'] = 'invalid-crop'
         return None
 
     processed = preprocess_well(well_gray_np)
@@ -708,9 +715,9 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
     illum_otsu_close = cv2.morphologyEx(
         illum_otsu, cv2.MORPH_CLOSE, kernel, iterations=1)
 
-    def with_quiet_zone(image, value=255):
+    def with_quiet_zone(image, ratio=0.18, value=255):
         h, w = image.shape
-        border = max(10, int(min(h, w) * 0.18))
+        border = max(8, int(min(h, w) * ratio))
         return cv2.copyMakeBorder(
             image,
             border,
@@ -723,13 +730,13 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
 
     attempts = [
         well_gray_np,
+        clahe,
+        otsu,
         illum,
         processed,
         illum_processed,
-        clahe,
         clahe_strong,
         equalized,
-        otsu,
         illum_otsu,
         otsu_open,
         illum_otsu_close,
@@ -748,21 +755,21 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
         cv2.bitwise_not(adaptive_mean),
         cv2.bitwise_not(adaptive_gaussian),
         cv2.bitwise_not(adaptive_gaussian_tight),
-        with_quiet_zone(well_gray_np, 255),
-        with_quiet_zone(illum, 255),
-        with_quiet_zone(processed, 255),
-        with_quiet_zone(illum_processed, 255),
-        with_quiet_zone(clahe, 255),
-        with_quiet_zone(clahe_strong, 255),
-        with_quiet_zone(equalized, 255),
-        with_quiet_zone(otsu, 255),
-        with_quiet_zone(illum_otsu, 255),
-        with_quiet_zone(adaptive_gaussian, 255),
-        with_quiet_zone(adaptive_gaussian_tight, 255),
-        with_quiet_zone(cv2.bitwise_not(otsu), 255),
-        with_quiet_zone(cv2.bitwise_not(illum_otsu), 255),
-        with_quiet_zone(cv2.bitwise_not(well_gray_np), 255),
-        with_quiet_zone(cv2.bitwise_not(processed), 255),
+        with_quiet_zone(well_gray_np, value=255),
+        with_quiet_zone(illum, value=255),
+        with_quiet_zone(processed, value=255),
+        with_quiet_zone(illum_processed, value=255),
+        with_quiet_zone(clahe, value=255),
+        with_quiet_zone(clahe_strong, value=255),
+        with_quiet_zone(equalized, value=255),
+        with_quiet_zone(otsu, value=255),
+        with_quiet_zone(illum_otsu, value=255),
+        with_quiet_zone(adaptive_gaussian, value=255),
+        with_quiet_zone(adaptive_gaussian_tight, value=255),
+        with_quiet_zone(cv2.bitwise_not(otsu), value=255),
+        with_quiet_zone(cv2.bitwise_not(illum_otsu), value=255),
+        with_quiet_zone(cv2.bitwise_not(well_gray_np), value=255),
+        with_quiet_zone(cv2.bitwise_not(processed), value=255),
     ]
 
     # Attempt 2 — scale to 75 % (dmscanlib's shrink+1 fallback)
@@ -786,20 +793,12 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
                 interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
             ))
 
-    rotations = {
-        90: cv2.ROTATE_90_CLOCKWISE,
-        180: cv2.ROTATE_180,
-        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
-    }
     seen_attempts = set()
     attempted_count = 0
     for attempt in attempts:
+        # libdmtx handles DataMatrix orientation internally. Explicitly trying
+        # four rotations multiplied slow searches without adding useful input.
         oriented_attempts = [attempt]
-        if attempted_count > 24:
-            oriented_attempts.extend((
-                cv2.flip(attempt, 1),
-                cv2.flip(attempt, 0),
-            ))
 
         for oriented in oriented_attempts:
             elapsed = time.monotonic() - started_at
@@ -810,6 +809,10 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
                         f'{label or "crop"} after {attempted_count} attempts '
                         f'in {elapsed:.2f}s'
                     )
+                if diagnostics is not None:
+                    diagnostics['reason'] = 'time-budget-exhausted'
+                    diagnostics['elapsedSeconds'] = round(elapsed, 3)
+                    diagnostics['attempts'] = attempted_count
                 return None
 
             oriented_key = (
@@ -821,7 +824,7 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
                 continue
             seen_attempts.add(oriented_key)
 
-            for angle in (0, 90, 180, 270):
+            for candidate in (oriented,):
                 elapsed = time.monotonic() - started_at
                 if elapsed > budget_seconds:
                     if DECODE_TIMING_ENABLED:
@@ -830,15 +833,19 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
                             f'{label or "crop"} after {attempted_count} '
                             f'attempts in {elapsed:.2f}s'
                         )
+                    if diagnostics is not None:
+                        diagnostics['reason'] = 'time-budget-exhausted'
+                        diagnostics['elapsedSeconds'] = round(elapsed, 3)
+                        diagnostics['attempts'] = attempted_count
                     return None
 
-                candidate = oriented if angle == 0 else cv2.rotate(
-                    oriented, rotations[angle])
-
+                # Test more meaningful image variants first. Extra shrink
+                # levels are deferred until the quick representations have
+                # had a chance at native resolution.
                 dmtx_options = (
-                    {'shrink': 1},
-                    {'shrink': 2},
-                    {'shrink': 3},
+                    ({'shrink': 1},)
+                    if attempted_count < 18
+                    else ({'shrink': 1}, {'shrink': 2}, {'shrink': 3})
                 )
 
                 for option in dmtx_options:
@@ -850,9 +857,15 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
                                 f'{label or "crop"} after {attempted_count} '
                                 f'attempts in {elapsed:.2f}s'
                             )
+                        if diagnostics is not None:
+                            diagnostics['reason'] = 'time-budget-exhausted'
+                            diagnostics['elapsedSeconds'] = round(elapsed, 3)
+                            diagnostics['attempts'] = attempted_count
                         return None
 
                     attempted_count += 1
+                    if diagnostics is not None:
+                        diagnostics['attempts'] = attempted_count
                     attempt_started_at = time.monotonic()
                     results = dmtx_decode(
                         PILImage.fromarray(candidate),
@@ -872,6 +885,9 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
                         decoded_text = results[0].data.decode(
                             'utf-8', errors='replace').strip()
                         if not is_plausible_barcode_text(decoded_text):
+                            if diagnostics is not None:
+                                diagnostics['rejectedTexts'].append(
+                                    decoded_text)
                             if DECODE_TIMING_ENABLED:
                                 print(
                                     f'[TIMING] rejected implausible dmtx '
@@ -896,6 +912,14 @@ def decode_well(well_gray_np, label=None, budget_seconds=None):
             f'in {elapsed:.2f}s after {attempted_count} attempts'
         )
 
+    if diagnostics is not None:
+        diagnostics['reason'] = (
+            'invalid-barcode-text'
+            if diagnostics.get('rejectedTexts')
+            else 'no-datamatrix-result'
+        )
+        diagnostics['elapsedSeconds'] = round(elapsed, 3)
+        diagnostics['attempts'] = attempted_count
     return None
 
 
@@ -1483,6 +1507,15 @@ def extract_barcode_core_variants(crop_np):
                 warped = warp_quad(source, box)
                 if warped is not None:
                     add_variant(warped)
+                    normalized_warp = cv2.resize(
+                        warped, (128, 128), interpolation=cv2.INTER_CUBIC)
+                    add_variant(normalized_warp)
+                    add_variant(cv2.copyMakeBorder(
+                        normalized_warp,
+                        24, 24, 24, 24,
+                        cv2.BORDER_CONSTANT,
+                        value=255,
+                    ))
 
                 perimeter = cv2.arcLength(contour, True)
                 approx = cv2.approxPolyDP(contour, 0.06 * perimeter, True)
@@ -1494,6 +1527,15 @@ def extract_barcode_core_variants(crop_np):
                     )
                     if warped is not None:
                         add_variant(warped)
+                        normalized_warp = cv2.resize(
+                            warped, (128, 128), interpolation=cv2.INTER_CUBIC)
+                        add_variant(normalized_warp)
+                        add_variant(cv2.copyMakeBorder(
+                            normalized_warp,
+                            24, 24, 24, 24,
+                            cv2.BORDER_CONSTANT,
+                            value=255,
+                        ))
 
     return variants
 
@@ -1659,19 +1701,30 @@ def prioritize_decode_variants(crops):
     if len(normalized) <= original_count:
         return normalized
 
-    anchored = normalized[:original_count]
+    # Keep only the first few proven source crops ahead of the ranked set.
+    # Anchoring every source crop delayed rectified variants until the budget
+    # was already exhausted on difficult wells.
+    anchored_count = min(3, original_count)
+    anchored = normalized[:anchored_count]
     ranked = sorted(
-        normalized[original_count:],
+        normalized[anchored_count:],
         key=score_decode_variant,
         reverse=True,
     )
     return anchored + ranked[:DECODE_MAX_VARIANTS_PER_WELL - len(anchored)]
 
 
-def decode_crop_variants(crops, label=None):
+def decode_crop_variants(crops, label=None, diagnostics=None):
     started_at = time.monotonic()
 
+    if diagnostics is not None:
+        diagnostics.clear()
+        diagnostics['label'] = label or 'well'
+        diagnostics['inputCropCount'] = len(crops)
+
     if not crops:
+        if diagnostics is not None:
+            diagnostics['reason'] = 'no-valid-crops'
         if DECODE_TIMING_ENABLED:
             print(f'[TIMING] no valid crop variants for {label or "well"}')
         return None
@@ -1699,12 +1752,15 @@ def decode_crop_variants(crops, label=None):
         elapsed = time.monotonic() - started_at
         remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
         if remaining <= 0:
+            if diagnostics is not None:
+                diagnostics['reason'] = 'crop-group-budget-exhausted'
             return None
 
         barcode = decode_well(
             crop,
             label=f'{label or "well"} raw crop {idx}',
             budget_seconds=min(DECODE_QUICK_PROBE_BUDGET_SECONDS, remaining),
+            diagnostics=diagnostics,
         )
         if barcode:
             if DECODE_TIMING_ENABLED:
@@ -1718,7 +1774,12 @@ def decode_crop_variants(crops, label=None):
     prepared_at = time.monotonic()
     crops = prioritize_decode_variants(crops)
 
+    if diagnostics is not None:
+        diagnostics['preparedCropCount'] = len(crops)
+
     if not crops:
+        if diagnostics is not None:
+            diagnostics['reason'] = 'no-valid-expanded-crops'
         if DECODE_TIMING_ENABLED:
             print(f'[TIMING] no valid expanded variants for {label or "well"}')
         return None
@@ -1731,26 +1792,11 @@ def decode_crop_variants(crops, label=None):
                 f'{label or "well"} in {prep_elapsed:.2f}s'
             )
 
-    for idx, crop in enumerate(crops[:DECODE_QUICK_PROBE_CROPS]):
-        elapsed = time.monotonic() - started_at
-        remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
-        if remaining <= 0:
-            return None
-
-        barcode = decode_well(
-            crop,
-            label=f'{label or "well"} quick crop {idx}',
-            budget_seconds=min(DECODE_QUICK_PROBE_BUDGET_SECONDS, remaining),
-        )
-        if barcode:
-            if DECODE_TIMING_ENABLED:
-                print(
-                    f'[TIMING] decoded {label or "well"} with quick '
-                    f'crop {idx} in {time.monotonic() - started_at:.2f}s'
-                )
-            return barcode
-
-    for idx, crop in enumerate(crops):
+    # The first source crops were already tested by the raw fast path. Skip
+    # them here so the remaining budget reaches ranked rectified/thresholded
+    # representations instead of decoding identical pixels again.
+    prepared_start = min(DECODE_QUICK_PROBE_CROPS, len(crops))
+    for idx, crop in enumerate(crops[prepared_start:], start=prepared_start):
         elapsed = time.monotonic() - started_at
         remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
         if remaining <= 0:
@@ -1759,12 +1805,16 @@ def decode_crop_variants(crops, label=None):
                     f'[TIMING] crop group budget hit before dmtx '
                     f'for {label or "well"} at crop {idx}'
                 )
+            if diagnostics is not None:
+                diagnostics['reason'] = 'crop-group-budget-exhausted'
+                diagnostics['elapsedSeconds'] = round(elapsed, 3)
             return None
 
         barcode = decode_well(
             crop,
             label=f'{label or "well"} crop {idx}',
-            budget_seconds=min(DECODE_WELL_BUDGET_SECONDS, remaining),
+            budget_seconds=min(1.0, remaining),
+            diagnostics=diagnostics,
         )
         if barcode:
             if DECODE_TIMING_ENABLED:
@@ -1781,6 +1831,9 @@ def decode_crop_variants(crops, label=None):
             f'in {elapsed:.2f}s'
         )
 
+    if diagnostics is not None:
+        diagnostics.setdefault('reason', 'no-datamatrix-result')
+        diagnostics['elapsedSeconds'] = round(elapsed, 3)
     return None
 
 
@@ -1865,8 +1918,8 @@ def detect_barcode_candidates_global(full_img, rows, cols):
 
 def cluster_barcode_candidates(candidates, rows, cols):
     """
-    Group barcode candidates into separate plates using distance-based clustering.
-    This is what allows multiple plates on the same scanner bed.
+    Group nearby barcode candidates so the strongest single plate can be
+    isolated from stray detections elsewhere on the scanner bed.
     """
     import numpy as np
 
@@ -2178,7 +2231,9 @@ def score_a1_corner_marker(corner_patch):
     if lines is None:
         return best_score, scored_lines
 
-    for line in lines[:, 0, :]:
+    # OpenCV versions return Hough lines as either (N, 1, 4) or (N, 4).
+    # Normalize both forms before unpacking the endpoints.
+    for line in lines.reshape(-1, 4):
         x1, y1, x2, y2 = [float(value) for value in line]
         dx = x2 - x1
         dy = y2 - y1
@@ -2597,36 +2652,40 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
     }
 
 
-def detect_plate_layouts_from_full_image(full_img, rows, cols):
+def detect_plate_layout_from_full_image(full_img, rows, cols):
     """
-    Barcode-first detector.
+    Detect exactly one plate using barcode candidates from the full image.
 
-    Returns a list of detected plates.
-    Each detected plate has its own barcode crop layout.
+    If more than one candidate cluster exists, use the cluster whose size is
+    closest to the expected well count, then prefer its aggregate score.
     """
     candidates = detect_barcode_candidates_global(full_img, rows, cols)
     clusters = cluster_barcode_candidates(candidates, rows, cols)
 
-    plate_layouts = []
+    if not clusters:
+        print('[DEBUG] No single-plate barcode cluster detected')
+        return None
 
-    for idx, cluster in enumerate(clusters):
-        layout = build_layout_from_barcode_cluster(
-            cluster,
-            full_img,
-            rows,
-            cols,
-            plate_index=idx
+    target = rows * cols
+    selected_cluster = max(
+        clusters,
+        key=lambda cluster: (
+            -abs(len(cluster) - target),
+            sum(float(candidate.get('score', 0)) for candidate in cluster),
         )
-
-        if layout is not None:
-            plate_layouts.append(layout)
-
+    )
     print(
-        f'[DEBUG] Plate layouts detected from full image: '
-        f'{len(plate_layouts)}'
+        f'[DEBUG] Selected one plate cluster with '
+        f'{len(selected_cluster)} candidate(s)'
     )
 
-    return plate_layouts
+    return build_layout_from_barcode_cluster(
+        selected_cluster,
+        full_img,
+        rows,
+        cols,
+        plate_index=0
+    )
 
 
 def scale_plate_layouts(plate_layouts, scale_x, scale_y, image_shape):
@@ -2671,43 +2730,22 @@ def crop_barcode_from_layout(image_np, row_idx, col_idx, layout):
     return image_np[y1:y2, x1:x2]
 
 
-def draw_multi_plate_debug(image_np, plate_layouts, rows, cols):
+def draw_single_plate_debug(image_np, plate, rows, cols):
     """
-    Save a debug image showing all detected barcode crop boxes.
+    Create a debug image showing the selected plate's barcode crop boxes.
     """
     import cv2
 
     debug = cv2.cvtColor(image_np, cv2.COLOR_GRAY2BGR)
+    layout = plate['layout']
 
-    for plate in plate_layouts:
-        plate_idx = plate.get('plateIndex', 0)
-        layout = plate['layout']
+    for r in range(rows):
+        for c in range(cols):
+            if (r, c) not in layout:
+                continue
 
-        for r in range(rows):
-            for c in range(cols):
-                if (r, c) not in layout:
-                    continue
-
-                x1, y1, x2, y2 = layout[(r, c)]
-
-                cv2.rectangle(
-                    debug,
-                    (x1, y1),
-                    (x2, y2),
-                    (0, 0, 255),
-                    2
-                )
-
-                if r == 0 and c == 0:
-                    cv2.putText(
-                        debug,
-                        f'Plate {plate_idx + 1}',
-                        (x1, max(20, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.8,
-                        (0, 0, 255),
-                        2
-                    )
+            x1, y1, x2, y2 = layout[(r, c)]
+            cv2.rectangle(debug, (x1, y1), (x2, y2), (0, 0, 255), 2)
 
     return debug
 
@@ -2797,6 +2835,44 @@ def reject_duplicate_barcodes(results):
     return rejected
 
 
+def save_failed_well_diagnostics(crops, plate_id, position, diagnostics):
+    """Persist source crops and decoder metadata for a failed well."""
+    import cv2
+
+    root = scan_state.get('failedCropDirectory')
+    if not root:
+        return None
+
+    well_dir = os.path.join(root, f'{plate_id}_{position}')
+    os.makedirs(well_dir, exist_ok=True)
+
+    saved_crops = []
+    for index, crop in enumerate(crops):
+        normalized = normalize_decode_input(crop)
+        if normalized is None:
+            continue
+        filename = f'source_crop_{index:02d}.png'
+        path = os.path.join(well_dir, filename)
+        if cv2.imwrite(path, normalized):
+            saved_crops.append(filename)
+
+    manifest = dict(diagnostics or {})
+    manifest.update({
+        'plateId': plate_id,
+        'position': position,
+        'savedSourceCrops': saved_crops,
+    })
+    with open(os.path.join(well_dir, 'diagnostics.json'), 'w',
+              encoding='utf-8') as output:
+        json.dump(manifest, output, indent=2)
+
+    print(
+        f'[DEBUG] Saved failed-well diagnostics for {plate_id} {position}: '
+        f'{well_dir}'
+    )
+    return well_dir
+
+
 def decode_plate_well(image_for_plate, layout, fallback_contour,
                       rows, cols, row_labels, plate_id, plate_index,
                       row_idx, col_idx, predecoded_layout=None):
@@ -2842,7 +2918,12 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
                 layout
             )
 
-        barcode = decode_crop_variants(crops, label=f'{plate_id} {position}')
+        diagnostics = {}
+        barcode = decode_crop_variants(
+            crops,
+            label=f'{plate_id} {position}',
+            diagnostics=diagnostics,
+        )
 
         if barcode:
             return {
@@ -2858,6 +2939,12 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
                 'decodeSource': 'crop-recovery',
             }
 
+        diagnostic_dir = save_failed_well_diagnostics(
+            crops,
+            plate_id,
+            position,
+            diagnostics,
+        )
         return {
             'plateId': plate_id,
             'plateIndex': plate_index,
@@ -2868,6 +2955,10 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
             'barcode': None,
             'sampleName': None,
             'sampleType': None,
+            'decodeIssue': diagnostics.get(
+                'reason', 'no-datamatrix-result'),
+            'decodeDiagnostics': diagnostics,
+            'diagnosticDirectory': diagnostic_dir,
         }
 
     except Exception as e:
@@ -2883,7 +2974,91 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
             'barcode': None,
             'sampleName': None,
             'sampleType': None,
+            'decodeIssue': 'decode-exception',
+            'decodeDiagnostics': {'exception': str(e)},
         }
+
+
+def build_targeted_retry_variants(crops):
+    """Build a small, bounded recovery set for the four-second retry."""
+    import cv2
+    import numpy as np
+
+    variants = []
+    seen = set()
+
+    def add(image):
+        image = normalize_decode_input(image)
+        if image is None:
+            return
+        key = (image.shape, image.tobytes()[:96], image.tobytes()[-96:])
+        if key in seen:
+            return
+        seen.add(key)
+        variants.append(image.copy())
+
+    for crop in crops[:3]:
+        crop = normalize_decode_input(crop)
+        if crop is None:
+            continue
+
+        add(crop)
+        h, w = crop.shape[:2]
+        for ratio in (0.15, 0.25):
+            border = max(8, int(min(h, w) * ratio))
+            add(cv2.copyMakeBorder(
+                crop,
+                border,
+                border,
+                border,
+                border,
+                cv2.BORDER_CONSTANT,
+                value=255,
+            ))
+
+        enhanced = cv2.createCLAHE(
+            clipLimit=2.5, tileGridSize=(4, 4)).apply(crop)
+        threshold = max(35, float(np.percentile(enhanced, 62)))
+        mask = (enhanced >= threshold).astype('uint8') * 255
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            iterations=1,
+        )
+        contours, _ = cv2.findContours(
+            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates = []
+        for contour in contours:
+            x, y, width, height = cv2.boundingRect(contour)
+            area_ratio = (width * height) / max(1, w * h)
+            squareness = min(width, height) / max(1, max(width, height))
+            if 0.08 <= area_ratio <= 0.90 and squareness >= 0.55:
+                center_distance = abs((x + width / 2) - w / 2) + abs(
+                    (y + height / 2) - h / 2)
+                candidates.append((
+                    area_ratio * squareness / (1 + center_distance),
+                    contour,
+                ))
+
+        if candidates:
+            contour = max(candidates, key=lambda item: item[0])[1]
+            warped = warp_quad(crop, cv2.boxPoints(cv2.minAreaRect(contour)),
+                               output_side=128)
+            if warped is not None:
+                add(warped)
+                border = 24
+                add(cv2.copyMakeBorder(
+                    warped,
+                    border,
+                    border,
+                    border,
+                    border,
+                    cv2.BORDER_CONSTANT,
+                    value=255,
+                ))
+
+    return variants[:FAST_RETRY_MAX_CROPS]
 
 
 def fast_retry_failed_well(image_for_plate, layout, fallback_contour,
@@ -2921,7 +3096,7 @@ def fast_retry_failed_well(image_for_plate, layout, fallback_contour,
             )
 
         started_at = time.monotonic()
-        crops = prioritize_decode_variants(crops)[:FAST_RETRY_MAX_CROPS]
+        crops = build_targeted_retry_variants(crops)
 
         for crop_idx, crop in enumerate(crops):
             remaining = FAST_RETRY_TOTAL_BUDGET_SECONDS - (
@@ -2983,6 +3158,14 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
     try:
         print(f"[DEBUG] scanner_name received: '{scanner_name}'")
+
+        failed_crop_directory = os.path.join(
+            tempfile.gettempdir(),
+            'labscan_failed_crops',
+            datetime.now().strftime('%Y%m%d_%H%M%S_%f'),
+        )
+        os.makedirs(failed_crop_directory, exist_ok=True)
+        scan_state['failedCropDirectory'] = failed_crop_directory
 
         image_path = None
 
@@ -3055,24 +3238,26 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
                 # Primary path:
                 # detect on a smaller full-bed image, then decode raw pixels.
-                plate_layouts = detect_plate_layouts_from_full_image(
+                plate_layout = detect_plate_layout_from_full_image(
                     detection_img,
                     rows,
                     cols
                 )
-                plate_layouts = scale_plate_layouts(
-                    plate_layouts,
-                    scale_x,
-                    scale_y,
-                    full_img.shape
-                )
+                plate_layouts = []
+                if plate_layout:
+                    plate_layouts = scale_plate_layouts(
+                        [plate_layout],
+                        scale_x,
+                        scale_y,
+                        full_img.shape
+                    )
 
                 if plate_layouts:
                     use_barcode_first = True
 
-                    debug = draw_multi_plate_debug(
+                    debug = draw_single_plate_debug(
                         full_img,
-                        plate_layouts,
+                        plate_layouts[0],
                         rows,
                         cols
                     )
@@ -3080,19 +3265,17 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                     cv2.imwrite(
                         os.path.join(
                             tempfile.gettempdir(),
-                            'labscan_multi_plate_debug.png'
+                            'labscan_single_plate_debug.png'
                         ),
                         debug
                     )
 
                     scan_state['message'] = (
-                        f'Detected {len(plate_layouts)} plate(s) — '
-                        f'decoding wells...'
+                        'Detected plate — decoding wells...'
                     )
 
                     print(
-                        f'[DEBUG] Using barcode-first detection for '
-                        f'{len(plate_layouts)} plate(s)'
+                        '[DEBUG] Using barcode-first single-plate detection'
                     )
 
                 else:
@@ -3439,7 +3622,7 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
         scan_state['message'] = (
             f'Scan complete! {success_count} of {len(results)} '
-            f'barcodes read across {len(plates_output)} plate(s).'
+            'barcodes read from the plate.'
         )
 
         if scan_state.get('demoMode'):
@@ -3450,7 +3633,7 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
         if use_barcode_first:
             scan_state['message'] += (
-                ' Detection mode: barcode-first multi-plate.'
+                ' Detection mode: barcode-first single-plate.'
             )
 
         if duplicate_rejections:
@@ -3511,7 +3694,7 @@ def build_scan_result(project, results, scanner_name=None):
 def scan_result_to_csv(results):
     """
     Convert well results to CSV text.
-    Includes plate ID for multi-plate scans.
+    Retains the Plate column for export compatibility.
     """
     output = StringIO()
     writer = csv.writer(output)
@@ -3759,7 +3942,7 @@ def capture_image(scanner_name, rows=8, cols=12):
     raise Exception('Scanner capture failed. ' + ' | '.join(errors))
 
 
-def configure_twain_flatbed_source(source, dpi=600):
+def configure_twain_flatbed_source(source, dpi=300):
     """
     Configure TWAIN scanner for consistent flatbed capture.
 
@@ -3874,7 +4057,7 @@ def configure_twain_flatbed_source(source, dpi=600):
         print(f'[DEBUG] TWAIN image layout not applied: {exc}')
 
 
-def capture_image_twain(scanner_name, dpi=600):
+def capture_image_twain(scanner_name, dpi=300):
     import twain
     from twain.lowlevel import constants
 
@@ -3925,7 +4108,7 @@ def capture_image_twain(scanner_name, dpi=600):
             pass
 
 
-def capture_image_wia(scanner_name, dpi=600):
+def capture_image_wia(scanner_name, dpi=300):
     import win32com.client
     import pythoncom
 
@@ -4100,7 +4283,7 @@ def disable_wia_auto_enhancements(item):
         )
 
 
-def configure_wia_flatbed_item(item, dpi=600):
+def configure_wia_flatbed_item(item, dpi=300):
     """
     Configure WIA scanner for full-bed flatbed capture.
 
