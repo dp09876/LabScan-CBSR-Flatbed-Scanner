@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.venv*/
+.env
+
+# Frontend
+node_modules/
+dist/
+dist-ssr/
+.vite/
+.vite-temp/
+.npm-cache/
+*.local
+
+# Logs and generated output
+*.log
+logs/
+
+# Build/packaging output and release artifacts (ship via GitHub Releases, not git)
+backend/build/
+backend/dist/
+release/
+*.exe
+*.dll
+*.pyz
+*.pkg
+
+# Scan output / debug captures
+*.bmp
+/*.png
+/*.jpg
+decode_probe_crops/
+.tmp-python/
+
+# Stray/leftover lockfile at repo root (frontend/package-lock.json is the real one)
+/package-lock.json
+
+# Local agent/editor files
+.agents/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
