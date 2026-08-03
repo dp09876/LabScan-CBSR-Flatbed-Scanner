@@ -17,6 +17,13 @@ dist-ssr/
 *.log
 logs/
 
+# Scan output / debug captures
+*.bmp
+/*.png
+
+# Stray/leftover lockfile at repo root (frontend/package-lock.json is the real one)
+/package-lock.json
+
 # Local agent/editor files
 .agents/
 .vscode/*

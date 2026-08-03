@@ -13,3 +13,6 @@ Pillow>=10.0
 pylibdmtx>=0.1.10
 pywin32; platform_system == "Windows"
 pytwain==2.3.0; platform_system == "Windows"
+
+# Linux/macOS scanning uses the `scanimage` CLI from sane-backends, a system
+# package (not pip-installable) — see README for install instructions.

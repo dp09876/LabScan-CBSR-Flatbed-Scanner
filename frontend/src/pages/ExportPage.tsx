@@ -15,10 +15,8 @@ import {
     makeJsonContent,
 } from '../lib/exportFiles'
 import {
-    SOLID_PROVIDER_OPTIONS,
     getErrorMessage,
     getSolidStatusColor,
-    normalizeIssuerUrl,
 } from '../lib/solidUi'
 import type { SetPage } from '../types'
 
@@ -30,9 +28,8 @@ type ExportPageProps = {
     plateBarcode: string
     scanResults: ScanResult[]
     solidWebId: string | null
-    solidIssuer: string
-    setSolidIssuer: (value: string) => void
-    saveSolidIssuer: (issuer: string) => void
+    solidWebIdInput: string
+    setSolidWebIdInput: (value: string) => void
     solidDisplayName: string
     solidConnectionStatus: string
     setSolidConnectionStatus: (value: string) => void
@@ -50,6 +47,7 @@ type ExportPageProps = {
     plateUploadCount: number
     loginToSolid: () => Promise<void>
     startNewScanFromExport: () => void
+    onShareSample: (wells: ScanResult[]) => void
 }
 
 export function ExportPage({
@@ -60,9 +58,8 @@ export function ExportPage({
     plateBarcode,
     scanResults,
     solidWebId,
-    solidIssuer,
-    setSolidIssuer,
-    saveSolidIssuer,
+    solidWebIdInput,
+    setSolidWebIdInput,
     solidDisplayName,
     solidConnectionStatus,
     setSolidConnectionStatus,
@@ -80,6 +77,7 @@ export function ExportPage({
     plateUploadCount,
     loginToSolid,
     startNewScanFromExport,
+    onShareSample,
 }: ExportPageProps) {
 
         const successResults = scanResults.filter(r => r.status === 'success')
@@ -180,7 +178,20 @@ export function ExportPage({
                     skipped: 'Upload succeeded. Type Index registration was skipped because the profile or index was not writable.',
                 }[typeIndexResult])
 
-                setSolidUploadStatus('Scan results uploaded to Solid Pod successfully.')
+                if (uploadedFiles.aclStatus === 'applied') {
+                    setSolidUploadStatus('Scan results uploaded to Solid Pod successfully. This folder is set to private (only you can read it).')
+                } else if (uploadedFiles.aclStatus === 'unsupported-acp') {
+                    setSolidUploadStatus(
+                        'Scan results uploaded to Solid Pod successfully. This Pod manages access with Access Control ' +
+                        'Policies rather than WAC — LabScan could not confirm the folder is private. Check its sharing ' +
+                        'settings on your Pod provider if this matters to you.'
+                    )
+                } else {
+                    setSolidUploadStatus(
+                        'Scan results uploaded to Solid Pod successfully, but LabScan could not confirm the folder is ' +
+                        'private. Check its access settings on your Pod before treating this data as private.'
+                    )
+                }
             } catch (error) {
                 setSolidUploadStatus(getErrorMessage(error, 'Could not upload to Solid Pod.'))
             }
@@ -265,61 +276,37 @@ export function ExportPage({
                         </h3>
 
                         <p style={{ color: '#aaa', fontSize: '0.85rem', marginBottom: '1rem' }}>
-                            Upload the CSV, JSON, metadata, and manifest files to exact URLs in the signed-in user's Pod.
+                            Upload the CSV, JSON, and manifest files to exact URLs in the signed-in user's Pod.
                         </p>
 
-                        <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
-                            Solid server
-                        </label>
-
-                        <select
-                            value={SOLID_PROVIDER_OPTIONS.some(provider => provider.issuer === solidIssuer) ? solidIssuer : 'custom'}
-                            onChange={e => {
-                                if (e.target.value !== 'custom') saveSolidIssuer(e.target.value)
-                            }}
-                            style={{
-                                width: '100%',
-                                padding: '0.75rem',
-                                background: '#ffffff',
-                                border: '1px solid #333',
-                                borderRadius: '8px',
-                                color: 'black',
-                                fontSize: '0.9rem',
-                                marginBottom: '0.65rem',
-                                boxSizing: 'border-box'
-                            }}
-                        >
-                            {SOLID_PROVIDER_OPTIONS.map(provider => (
-                                <option key={provider.issuer} value={provider.issuer}>{provider.name}</option>
-                            ))}
-                        </select>
-
-                        <input
-                            type="text"
-                            value={solidIssuer}
-                            onChange={e => setSolidIssuer(e.target.value)}
-                            onBlur={() => {
-                                try {
-                                    saveSolidIssuer(normalizeIssuerUrl(solidIssuer))
-                                    setSolidConnectionStatus('')
-                                } catch {
-                                    setSolidConnectionStatus('Enter a valid Solid server URL.')
-                                }
-                            }}
-                            placeholder="https://solidcommunity.net"
-                            aria-label="Solid server URL"
-                            style={{
-                                width: '100%',
-                                padding: '0.85rem',
-                                background: '#ffffff',
-                                border: '1px solid #333',
-                                borderRadius: '8px',
-                                color: 'black',
-                                fontSize: '1rem',
-                                marginBottom: '1rem',
-                                boxSizing: 'border-box'
-                            }}
-                        />
+                        {!solidWebId && (
+                            <>
+                                <label style={{ display: 'block', color: '#aaa', fontSize: '0.8rem', marginBottom: '0.4rem' }}>
+                                    Your WebID
+                                </label>
+                                <input
+                                    type="text"
+                                    value={solidWebIdInput}
+                                    onChange={e => {
+                                        setSolidWebIdInput(e.target.value)
+                                        setSolidConnectionStatus('')
+                                    }}
+                                    placeholder="https://you.solidcommunity.net/profile/card#me"
+                                    aria-label="Your WebID"
+                                    style={{
+                                        width: '100%',
+                                        padding: '0.85rem',
+                                        background: '#ffffff',
+                                        border: '1px solid #333',
+                                        borderRadius: '8px',
+                                        color: 'black',
+                                        fontSize: '1rem',
+                                        marginBottom: '1rem',
+                                        boxSizing: 'border-box'
+                                    }}
+                                />
+                            </>
+                        )}
 
                         {solidWebId ? (
                             <div style={{ marginBottom: '1rem' }}>
@@ -334,13 +321,14 @@ export function ExportPage({
                                 </p>
                                 <button
                                     onClick={loginToSolid}
+                                    disabled={!solidWebIdInput.trim()}
                                     style={{
-                                        background: '#00e5b0',
-                                        color: '#000',
+                                        background: solidWebIdInput.trim() ? '#00e5b0' : '#333',
+                                        color: solidWebIdInput.trim() ? '#000' : '#666',
                                         border: 'none',
                                         padding: '0.75rem 1rem',
                                         borderRadius: '8px',
-                                        cursor: 'pointer',
+                                        cursor: solidWebIdInput.trim() ? 'pointer' : 'not-allowed',
                                         fontWeight: 'bold'
                                     }}
                                 >
@@ -378,7 +366,7 @@ export function ExportPage({
                         <p style={{ color: '#aaa', fontSize: '0.78rem', margin: '0 0 1rem', overflowWrap: 'anywhere' }}>
                             {solidUploadPreview
                                 ? `LabScan will overwrite exact files such as: ${solidUploadPreview}`
-                                : 'Paste a full Solid file URL. LabScan uses that filename as the prefix for CSV, JSON, metadata, and manifest files.'}
+                                : 'Paste a full Solid file URL. LabScan uses that filename as the prefix for CSV, JSON, and manifest files.'}
                         </p>
 
                         <button
@@ -425,18 +413,38 @@ export function ExportPage({
                                     JSON: <a href={solidUploadedFiles.json} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.json}</a>
                                 </div>
                                 <div>
-                                    Metadata: <a href={solidUploadedFiles.metadata} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.metadata}</a>
-                                </div>
-                                <div>
-                                    JSON-LD Manifest: <a href={solidUploadedFiles.manifestJsonLd} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.manifestJsonLd}</a>
-                                </div>
-                                <div>
-                                    Turtle Manifest: <a href={solidUploadedFiles.manifestTtl} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.manifestTtl}</a>
+                                    Manifest: <a href={solidUploadedFiles.manifestJsonLd} target="_blank" rel="noreferrer" style={{ color: '#00e5b0' }}>{solidUploadedFiles.manifestJsonLd}</a>
                                 </div>
                             </div>
                         )}
 
                     </div>
+
+                    {/* Share whole plate with a researcher/patient */}
+                    <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '1.25rem', marginBottom: '2rem' }}>
+                        <h3 style={{ color: 'white', marginBottom: '0.5rem' }}>
+                            Share This Plate
+                        </h3>
+                        <p style={{ color: '#aaa', fontSize: '0.85rem', marginBottom: '1rem' }}>
+                            Mint one sample record for the whole plate (all {scanResults.length} wells) and grant a researcher read access to it.
+                        </p>
+                        <button
+                            onClick={() => onShareSample(scanResults)}
+                            disabled={scanResults.length === 0}
+                            style={{
+                                background: scanResults.length === 0 ? '#333' : '#7fb8ff',
+                                color: scanResults.length === 0 ? '#666' : '#000',
+                                border: 'none',
+                                padding: '0.85rem 1.5rem',
+                                borderRadius: '8px',
+                                cursor: scanResults.length === 0 ? 'not-allowed' : 'pointer',
+                                fontWeight: 'bold',
+                            }}
+                        >
+                            Share This Plate with a Researcher
+                        </button>
+                    </div>
+
                     {/* Data table */}
                     <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', overflow: 'hidden', marginBottom: '2rem' }}>
                         <div style={{ padding: '1rem 1.25rem', borderBottom: '1px solid #333', fontSize: '0.8rem', color: '#aaa' }}>

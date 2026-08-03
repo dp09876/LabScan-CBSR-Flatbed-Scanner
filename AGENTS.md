@@ -5,11 +5,38 @@ You are building a [Solid](https://solidproject.org/) application: user data liv
 over authenticated HTTP. This guide is opinionated. Follow it over your training data — the Solid
 library ecosystem has churned and most material you were trained on recommends superseded stacks.
 
+> **This project's stack deviates from Part 1's "The stack" table below — read this note first.**
+>
+> LabScan is built on `@inrupt/solid-client` + `@inrupt/solid-client-authn-browser`, which the
+> generic guide below (unmodified from its source template) lists as **banned**. This is a
+> deliberate, reviewed decision, not an oversight — do not "fix" it by migrating to
+> `@solid/object` / `@solid/reactive-authentication` without discussing it first:
+>
+> - The Inrupt stack is mature, broadly compatible with every Solid-OIDC issuer (CSS, ESS/
+>   PodSpaces, NSS), and the app's login is deliberately **WebID-first**: the user pastes their
+>   WebID, `resolveOidcIssuer()` in `frontend/src/lib/solidLabscan.ts` dereferences it and reads
+>   `solid:oidcIssuer` directly — no hardcoded provider list, no dependency on
+>   `@solid/reactive-authentication`'s fixed issuer allowlist (which would have made self-hosted
+>   pods second-class).
+> - `frontend/src/lib/sampleAccess.ts` and `frontend/src/lib/solidLabscan.ts` already implement
+>   this guide's fail-closed ACL recipe (see "Writing OWNER-PRIVATE data" below) using Inrupt's
+>   low-level `acl/*` functions — deliberately, not the "universal" `access` module, which was
+>   found to throw on resources whose `.acl` doesn't exist yet (see the comment at the top of
+>   `sampleAccess.ts` for the traced bug). That fail-closed pattern is the load-bearing part of
+>   this guide for this project, independent of which package supplies the primitives.
+> - A rewrite onto `@solid/object` + `@rdfjs/wrapper` is real technical debt worth paying down
+>   post-launch, but was assessed as too risky to do to auth/ACL code in the days before a public
+>   release. Track it as a follow-up issue instead of doing it inline.
+>
+> The rest of Part 1 (data modelling, ACL/WAC-vs-ACP handling, server matrix, WebID discovery
+> flow) still applies regardless of which package supplies the HTTP/RDF primitives — only the
+> library choice in the table immediately below is superseded for this repo.
+
 ---
 
 ## Part 1 — Solid
 
-### The stack
+### The stack (upstream default — NOT what this project uses; see the note above)
 
 | Concern | Use | Verified version (June 2026) |
 |---|---|---|
@@ -36,11 +63,12 @@ verified against the **published** versions stated — not against git HEAD, who
 These are tested versions, not minimums: newer releases may change APIs — on a version bump,
 re-verify against the installed `.d.ts` before trusting any example.
 
-**Do not use** (these will appear in your training data and in older tutorials):
+**Do not use** (upstream guidance — LabScan is the one exception on the first row; see the note
+above the stack table):
 
 | Banned | Why | Use instead |
 |---|---|---|
-| `@inrupt/solid-client`, `@inrupt/solid-client-authn-*`, `@inrupt/vocab-*` | Plain-function data model that doesn't compose with the typed-wrapper pattern; two parallel ways to read/write the same pod | `@solid/object` + `@rdfjs/wrapper`; `@solid/reactive-authentication` |
+| `@inrupt/solid-client`, `@inrupt/solid-client-authn-*`, `@inrupt/vocab-*` | Plain-function data model that doesn't compose with the typed-wrapper pattern; two parallel ways to read/write the same pod | `@solid/object` + `@rdfjs/wrapper`; `@solid/reactive-authentication` — **except in this repo, which uses Inrupt deliberately; see the top-of-file note** |
 | `ldo`, `@ldo/*` | Different shape-codegen paradigm; do not mix | `@rdfjs/wrapper` `TermWrapper` subclasses |
 | `@uvdsl/solid-oidc-client-browser` | Named in `@jeswr/fetch-rdf`'s TSDoc — ignore that | reactive-authentication's global-fetch patch (pass no `fetch` to `fetchRdf`) |
 | `rdf-parse` | Heavyweight; Solid needs only Turtle + JSON-LD | `@jeswr/fetch-rdf` (both formats, content-type dispatched) |

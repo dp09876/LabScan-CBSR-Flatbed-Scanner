@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
     login,
     logout,
@@ -13,18 +13,24 @@ import { PreviewPage } from './pages/PreviewPage'
 import { ScannerPage } from './pages/ScannerPage'
 import { SetupPage } from './pages/SetupPage'
 import { ExportPage } from './pages/ExportPage'
+import { ShareSamplePage } from './pages/ShareSamplePage'
+import { ReceivedSamplesPage } from './pages/ReceivedSamplesPage'
+import { UsageLogPage } from './pages/UsageLogPage'
+import { SampleUpdatesPage } from './pages/SampleUpdatesPage'
 import {
     discoverSolidProfile,
+    resolveOidcIssuer,
     type ScanResult,
     type UploadedScanFiles,
 } from './lib/solidLabscan'
+import { ensureOwnInbox } from './lib/sampleInbox'
+import type { SampleRecord } from './lib/sampleRecords'
 import {
-    DEFAULT_SOLID_ISSUER,
     SOLID_FILE_PATH_STORAGE_KEY,
     SOLID_ISSUER_STORAGE_KEY,
+    SOLID_WEBID_STORAGE_KEY,
     getErrorMessage,
     getStoredPreference,
-    normalizeIssuerUrl,
 } from './lib/solidUi'
 import { getDefaultExportFileName } from './lib/exportFiles'
 import type { Page } from './types'
@@ -38,10 +44,13 @@ export default function App() {
     const [plateRows] = useState(8)
     const [plateCols] = useState(12)
     const [scanResults, setScanResults] = useState<ScanResult[]>([])
+    const [pendingSampleWells, setPendingSampleWells] = useState<ScanResult[] | null>(null)
+    const [pendingUsageLogSample, setPendingUsageLogSample] = useState<SampleRecord | null>(null)
     const [availableScanners, setAvailableScanners] = useState<string[]>([])
     const [showScannerList, setShowScannerList] = useState(false)
     const [solidWebId, setSolidWebId] = useState<string | null>(null)
-    const [solidIssuer, setSolidIssuer] = useState(() => getStoredPreference(SOLID_ISSUER_STORAGE_KEY, DEFAULT_SOLID_ISSUER))
+    const [solidIssuer, setSolidIssuer] = useState(() => getStoredPreference(SOLID_ISSUER_STORAGE_KEY))
+    const [solidWebIdInput, setSolidWebIdInput] = useState(() => getStoredPreference(SOLID_WEBID_STORAGE_KEY))
     const [solidDisplayName, setSolidDisplayName] = useState('')
     const [solidConnectionStatus, setSolidConnectionStatus] = useState('')
     const [solidUploadStatus, setSolidUploadStatus] = useState('')
@@ -60,12 +69,27 @@ export default function App() {
         localStorage.setItem(SOLID_ISSUER_STORAGE_KEY, issuer)
     }
 
+    const saveSolidWebIdInput = (webId: string) => {
+        setSolidWebIdInput(webId)
+        localStorage.setItem(SOLID_WEBID_STORAGE_KEY, webId)
+    }
+
     const saveSolidFilePath = (filePath: string) => {
         setSolidFilePath(filePath)
         localStorage.setItem(SOLID_FILE_PATH_STORAGE_KEY, filePath)
     }
 
+    // Only handle an actual Solid login callback. Restoring a previous session
+    // on every normal app load can trigger an immediate silent OIDC redirect.
+    const handledIncomingRedirect = useRef(false)
+
     useEffect(() => {
+        if (handledIncomingRedirect.current) return
+        const params = new URLSearchParams(window.location.search)
+        if (!params.has('code') || !params.has('state')) return
+
+        handledIncomingRedirect.current = true
+
         async function completeSolidLogin() {
             await handleIncomingRedirect({
                 restorePreviousSession: true,
@@ -82,22 +106,45 @@ export default function App() {
                 } catch (error) {
                     setSolidUploadStatus(getErrorMessage(error, 'Could not read your Solid profile.'))
                 }
+
+                // Best-effort: bootstrap this user's own inbox on login so a sample shared with
+                // them later (before they've ever opened Received Samples) has somewhere to
+                // land. Failure here is never fatal to login.
+                try {
+                    await ensureOwnInbox(session.info.webId, getSolidFetch())
+                } catch {
+                    // ignore — the inbox will simply be bootstrapped on first visit to those pages instead
+                }
             }
         }
 
         completeSolidLogin()
-    }, [solidIssuer])
+        // Runs once on a Solid callback only; solidIssuer is read at that time.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
 
     const loginToSolid = async () => {
-        let issuer = ''
-        try {
-            issuer = normalizeIssuerUrl(solidIssuer)
-            saveSolidIssuer(issuer)
-            setSolidConnectionStatus(`Connecting to ${issuer}...`)
-        } catch {
-            setSolidConnectionStatus('Enter a valid Solid server URL before logging in.')
+        const webId = solidWebIdInput.trim()
+
+        if (!webId) {
+            setSolidConnectionStatus('Enter your WebID on the home screen first.')
+            setPage('landing')
             return
         }
+
+        setSolidConnectionStatus('Looking up your Solid identity provider...')
+
+        let issuer = ''
+        try {
+            issuer = await resolveOidcIssuer(webId)
+        } catch (error) {
+            setSolidConnectionStatus(getErrorMessage(error, 'Could not read your WebID. Check the URL and try again.'))
+            return
+        }
+
+        saveSolidWebIdInput(webId)
+        saveSolidIssuer(issuer)
+        setSolidConnectionStatus(`Connecting to ${issuer}...`)
 
         await login({
             oidcIssuer: issuer,
@@ -124,6 +171,7 @@ export default function App() {
         setSolidUploadStatus('')
         setSolidUploadedFiles(null)
         setSolidTypeIndexStatus('')
+        setPendingSampleWells(null)
         setPlateUploadCount(prev => {
             const next = prev + 1
             localStorage.setItem('labscanPlateUploadCount', String(next))
@@ -132,12 +180,21 @@ export default function App() {
         setPage('scanning')
     }
 
+    const onShareSample = (wells: ScanResult[]) => {
+        setPendingSampleWells(wells)
+        setPage('share-sample')
+    }
+
+    const onLogUsage = (sample: SampleRecord) => {
+        setPendingUsageLogSample(sample)
+        setPage('usage-log')
+    }
+
     if (page === 'landing') {
         return <LandingPage
             setPage={setPage}
-            solidIssuer={solidIssuer}
-            setSolidIssuer={setSolidIssuer}
-            saveSolidIssuer={saveSolidIssuer}
+            solidWebIdInput={solidWebIdInput}
+            setSolidWebIdInput={setSolidWebIdInput}
             solidConnectionStatus={solidConnectionStatus}
             setSolidConnectionStatus={setSolidConnectionStatus}
             solidWebId={solidWebId}
@@ -203,9 +260,8 @@ export default function App() {
             plateBarcode={plateBarcode}
             scanResults={scanResults}
             solidWebId={solidWebId}
-            solidIssuer={solidIssuer}
-            setSolidIssuer={setSolidIssuer}
-            saveSolidIssuer={saveSolidIssuer}
+            solidWebIdInput={solidWebIdInput}
+            setSolidWebIdInput={setSolidWebIdInput}
             solidDisplayName={solidDisplayName}
             solidConnectionStatus={solidConnectionStatus}
             setSolidConnectionStatus={setSolidConnectionStatus}
@@ -223,7 +279,37 @@ export default function App() {
             plateUploadCount={plateUploadCount}
             loginToSolid={loginToSolid}
             startNewScanFromExport={startNewScanFromExport}
+            onShareSample={onShareSample}
         />
     }
+    if (page === 'share-sample') {
+        return <ShareSamplePage
+            setPage={setPage}
+            solidWebId={solidWebId}
+            loginToSolid={loginToSolid}
+            initialWells={pendingSampleWells}
+            plateFormat={plateFormat}
+        />
+    }
+    if (page === 'received-samples') {
+        return <ReceivedSamplesPage
+            setPage={setPage}
+            solidWebId={solidWebId}
+            loginToSolid={loginToSolid}
+            onLogUsage={onLogUsage}
+        />
+    }
+    if (page === 'usage-log') {
+        return <UsageLogPage
+            setPage={setPage}
+            solidWebId={solidWebId}
+            loginToSolid={loginToSolid}
+            sample={pendingUsageLogSample}
+        />
+    }
+    if (page === 'sample-updates') {
+        return <SampleUpdatesPage setPage={setPage} solidWebId={solidWebId} loginToSolid={loginToSolid} />
+    }
+
     return <div style={{ color: 'white', padding: '2rem' }}>Page: {page} — coming soon</div>
 }

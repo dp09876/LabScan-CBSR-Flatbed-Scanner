@@ -21,6 +21,21 @@ export function DashboardPage({ setPage, projectName, scannerName }: DashboardPa
                     Start Scan
                 </button>
 
+                <div style={{ display: 'flex', gap: '1rem', marginBottom: '1rem' }}>
+                    <button
+                        onClick={() => setPage('received-samples')}
+                        style={{ background: 'transparent', color: '#2f3d7a', border: '1px solid #2f3d7a', padding: '0.65rem 1.25rem', borderRadius: '8px', fontSize: '0.85rem', cursor: 'pointer', fontWeight: 'bold' }}
+                    >
+                        Received Samples
+                    </button>
+                    <button
+                        onClick={() => setPage('sample-updates')}
+                        style={{ background: 'transparent', color: '#2f3d7a', border: '1px solid #2f3d7a', padding: '0.65rem 1.25rem', borderRadius: '8px', fontSize: '0.85rem', cursor: 'pointer', fontWeight: 'bold' }}
+                    >
+                        Sample Updates
+                    </button>
+                </div>
+
                 <button
                     onClick={() => setPage('landing')}
                     style={{ background: 'trasnparent', color: '#aaa', border: 'none', cursor: 'pointer', fontSize: '1rem', position: 'fixed', bottom: '2rem', left: '2rem' }}

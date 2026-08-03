@@ -16,6 +16,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from scanner_profiles import get_default_scan_dpis
+import scanner_sane
 
 
 def get_frontend_dist_dir():
@@ -83,6 +84,13 @@ def get_scanners():
             )
     except Exception as exc:
         print(f'[DEBUG] TWAIN scanner discovery failed: {exc}')
+
+    # SANE (Linux/macOS via sane-backends' `scanimage` CLI). No-ops if
+    # `scanimage` isn't installed, mirroring how WIA/TWAIN no-op elsewhere.
+    try:
+        scanners.extend(scanner_sane.list_sane_scanners())
+    except Exception as exc:
+        print(f'[DEBUG] SANE scanner discovery failed: {exc}')
 
     scanners = dedupe_scanners(scanners)
 
@@ -3924,6 +3932,10 @@ def capture_image(scanner_name, rows=8, cols=12):
         result = capture_with_driver(capture_image_twain, device_name)
         if result:
             return result
+    if driver == 'SANE' and device_name:
+        result = capture_with_driver(scanner_sane.capture_image_sane, device_name)
+        if result:
+            return result
 
     try:
         result = capture_with_driver(capture_image_wia, scanner_name)
@@ -3938,6 +3950,13 @@ def capture_image(scanner_name, rows=8, cols=12):
             return result
     except Exception as exc:
         errors.append(f'TWAIN: {exc}')
+
+    try:
+        result = capture_with_driver(scanner_sane.capture_image_sane, scanner_name)
+        if result:
+            return result
+    except Exception as exc:
+        errors.append(f'SANE: {exc}')
 
     raise Exception('Scanner capture failed. ' + ' | '.join(errors))
 

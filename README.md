@@ -8,14 +8,18 @@ This project is still in trial/prototype mode. It includes an explicit demo scan
 
 ## Supported Platform
 
-- Windows is the primary target for packaging because scanner capture uses WIA/TWAIN APIs.
-- The React frontend can run anywhere Vite supports, but real scanner capture depends on the backend and Windows scanner drivers.
+- Windows is the primary packaging target and uses WIA/TWAIN scanner APIs (no extra setup beyond `pip install -r requirements.txt`).
+- Linux and macOS are supported for real scanner capture through [SANE](http://www.sane-project.org/) (`sane-backends`). Install the system package for your OS, then confirm your scanner is detected before launching LabScan:
+  - Linux: `sudo apt install sane-utils` (or your distro's equivalent), then `scanimage -L`
+  - macOS: `brew install sane-backends`, then `scanimage -L`
+  - If `scanimage -L` doesn't list your scanner, it isn't supported by an installed SANE backend yet — check the [SANE supported devices list](http://www.sane-project.org/sane-supported-devices.html) or try `sane-airscan` for network/AirScan-capable scanners.
+- The React frontend can run anywhere Vite supports.
 
 ## Requirements
 
 - Node.js and npm
 - Python 3.14+
-- A Windows-compatible flatbed scanner for real scans
+- A flatbed scanner supported by WIA/TWAIN (Windows) or SANE (Linux/macOS) for real scans
 - Optional: a Solid Pod account for cloud export
 
 ## Backend Setup
@@ -84,5 +88,5 @@ Recommended packaging direction for the current stage:
 ## Troubleshooting
 
 - If no scanner is detected, LabScan will offer a demo scanner for presentations and testing.
-- If real scans fail, check scanner drivers, WIA/TWAIN availability, backend logs, and whether the scanner is already in use.
+- If real scans fail, check scanner drivers, WIA/TWAIN availability (Windows), `scanimage -L` output (Linux/macOS), backend logs, and whether the scanner is already in use.
 - If Solid login or upload fails, verify the Solid issuer URL and that the target Pod folder is writable.

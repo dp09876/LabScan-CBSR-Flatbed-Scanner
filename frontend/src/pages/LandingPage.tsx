@@ -1,11 +1,10 @@
-import { SOLID_PROVIDER_OPTIONS, getSolidStatusColor, normalizeIssuerUrl } from '../lib/solidUi'
+import { getSolidStatusColor } from '../lib/solidUi'
 import type { SetPage } from '../types'
 
 type LandingPageProps = {
     setPage: SetPage
-    solidIssuer: string
-    setSolidIssuer: (value: string) => void
-    saveSolidIssuer: (issuer: string) => void
+    solidWebIdInput: string
+    setSolidWebIdInput: (value: string) => void
     solidConnectionStatus: string
     setSolidConnectionStatus: (value: string) => void
     solidWebId: string | null
@@ -16,7 +15,7 @@ type LandingPageProps = {
 
 const solidProviderSignupUrl = 'https://solidproject.org/get_a_pod'
 
-export function LandingPage({ setPage, solidIssuer, setSolidIssuer, saveSolidIssuer, solidConnectionStatus, setSolidConnectionStatus, solidWebId, solidDisplayName, loginToSolid, logoutOfSolid }: LandingPageProps) {
+export function LandingPage({ setPage, solidWebIdInput, setSolidWebIdInput, solidConnectionStatus, setSolidConnectionStatus, solidWebId, solidDisplayName, loginToSolid, logoutOfSolid }: LandingPageProps) {
 
         return (
             <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vw', display: 'flex', alignItems: 'center', flexDirection: 'column', padding: '2rem', boxSizing: 'border-box' }}>
@@ -64,46 +63,23 @@ export function LandingPage({ setPage, solidIssuer, setSolidIssuer, saveSolidIss
                         </div>
 
                         <label style={{ display: 'block', color: '#aaa', fontSize: '0.75rem', marginBottom: '0.35rem' }}>
-                            Solid server
+                            Your WebID
                         </label>
-
-                        <select
-                            value={SOLID_PROVIDER_OPTIONS.some(provider => provider.issuer === solidIssuer) ? solidIssuer : 'custom'}
-                            onChange={e => {
-                                if (e.target.value !== 'custom') saveSolidIssuer(e.target.value)
-                            }}
-                            aria-label="Choose a Solid server"
-                            style={{
-                                width: '100%',
-                                padding: '0.65rem',
-                                background: '#ffffff',
-                                border: '1px solid #333',
-                                borderRadius: '8px',
-                                color: 'black',
-                                fontSize: '0.9rem',
-                                marginBottom: '0.5rem',
-                                boxSizing: 'border-box'
-                            }}
-                        >
-                            {SOLID_PROVIDER_OPTIONS.map(provider => (
-                                <option key={provider.issuer} value={provider.issuer}>{provider.name}</option>
-                            ))}
-                        </select>
+                        <p style={{ color: '#aaa', fontSize: '0.75rem', margin: '0 0 0.5rem' }}>
+                            Works with any Solid Pod — solidcommunity.net, Inrupt PodSpaces, or a
+                            server you host yourself. LabScan looks up your identity provider
+                            automatically from your WebID.
+                        </p>
 
                         <input
                             type="text"
-                            value={solidIssuer}
-                            onChange={e => setSolidIssuer(e.target.value)}
-                            onBlur={() => {
-                                try {
-                                    saveSolidIssuer(normalizeIssuerUrl(solidIssuer))
-                                    setSolidConnectionStatus('')
-                                } catch {
-                                    setSolidConnectionStatus('Enter a valid Solid server URL.')
-                                }
+                            value={solidWebIdInput}
+                            onChange={e => {
+                                setSolidWebIdInput(e.target.value)
+                                setSolidConnectionStatus('')
                             }}
-                            placeholder="https://solidcommunity.net"
-                            aria-label="Solid server URL"
+                            placeholder="https://you.solidcommunity.net/profile/card#me"
+                            aria-label="Your WebID"
                             style={{
                                 width: '100%',
                                 padding: '0.65rem',
@@ -148,13 +124,14 @@ export function LandingPage({ setPage, solidIssuer, setSolidIssuer, saveSolidIss
                         ) : (
                             <button
                                 onClick={loginToSolid}
+                                disabled={!solidWebIdInput.trim()}
                                 style={{
-                                    background: '#00e5b0',
-                                    color: '#000',
+                                    background: solidWebIdInput.trim() ? '#00e5b0' : '#333',
+                                    color: solidWebIdInput.trim() ? '#000' : '#666',
                                     border: 'none',
                                     padding: '0.65rem 1rem',
                                     borderRadius: '8px',
-                                    cursor: 'pointer',
+                                    cursor: solidWebIdInput.trim() ? 'pointer' : 'not-allowed',
                                     fontWeight: 'bold',
                                     fontSize: '0.85rem'
                                 }}
