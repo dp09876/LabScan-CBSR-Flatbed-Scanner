@@ -6,6 +6,20 @@ LabScan is a prototype flatbed plate scanner app for reading 2D barcodes from we
 
 This project is still in trial/prototype mode. It includes an explicit demo scanner path so the app can be showcased without scanner hardware. Demo output is sample data and should not be treated as lab scan data.
 
+## Download (Windows)
+
+If you just want to run LabScan on Windows without installing Python or Node.js, download the latest packaged build from the [Releases page](https://github.com/dp09876/LabScan-CBSR-Flatbed-Scanner/releases):
+
+1. Download `LabScan-<version>-windows.zip` from the latest release.
+2. Extract it anywhere.
+3. Run `LabScan.exe` inside the extracted `LabScan` folder — it launches a local Flask server and opens the app at `http://127.0.0.1:5000`.
+
+This build is Windows-only (it uses WIA/TWAIN for scanner access, bundled via PyInstaller). macOS and Linux users should build/run from source below — SANE-based scanner support already works from source on those platforms; a packaged native build for them isn't available yet.
+
+## Build from source (developers, and macOS/Linux users)
+
+See "Backend Setup" and "Frontend Setup" below. macOS/Linux users should follow the SANE setup notes under "Supported Platform" first.
+
 ## Supported Platform
 
 - Windows is the primary packaging target and uses WIA/TWAIN scanner APIs (no extra setup beyond `pip install -r requirements.txt`).
@@ -84,6 +98,10 @@ Recommended packaging direction for the current stage:
 - Windows first
 - Flask backend packaged with PyInstaller
 - pywebview or Electron/Tauri wrapper for a desktop shell
+
+## License
+
+LabScan is licensed under the [GNU General Public License v2.0](./LICENSE). This project depends on `pytwain` (GPLv2) for Windows TWAIN scanner support, so the project as a whole is GPLv2-licensed.
 
 ## Troubleshooting
 
