@@ -23,7 +23,16 @@ import {
     saveSolidDatasetAt,
     setThing,
 } from '@inrupt/solid-client'
-import { ensureContainer, normalizeContainerUrl, type ScanResult, type SolidFetch } from './solidLabscan'
+import {
+    defaultLabscanContainer,
+    ensureContainer,
+    findPlateBarcodeMatch,
+    listPreviousScans,
+    normalizeContainerUrl,
+    type PreviousScan,
+    type ScanResult,
+    type SolidFetch,
+} from './solidLabscan'
 
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
 const PROV_ENTITY = 'http://www.w3.org/ns/prov#Entity'
@@ -352,7 +361,7 @@ export async function appendUsageSummary(
     return { appended: true, sample: await readSampleRecord(sampleIri, solidFetch) }
 }
 
-/** Lists every labscan:Sample this user has minted in their own samples container (best-effort — an absent container is treated as "no samples yet", not an error). */
+/** Lists every labscan:Sample this user has minted in their own samples container (best-effort — an absent container is treated as "no samples yet", not an error). Caps how many resources it fetches in parallel (same cap as `listPreviousScans`) so a container that's accumulated many records doesn't fire an unbounded burst of concurrent requests at the pod. */
 export async function listOwnSamples(containerUrl: string, solidFetch: SolidFetch): Promise<SampleRecord[]> {
     let container
     try {
@@ -361,7 +370,7 @@ export async function listOwnSamples(containerUrl: string, solidFetch: SolidFetc
         return []
     }
 
-    const urls = getContainedResourceUrlAll(container).filter((url) => url.endsWith('.ttl'))
+    const urls = getContainedResourceUrlAll(container).filter((url) => url.endsWith('.ttl')).slice(0, 25)
     const records = await Promise.all(
         urls.map(async (url): Promise<SampleRecord | null> => {
             try {
@@ -375,4 +384,53 @@ export async function listOwnSamples(containerUrl: string, solidFetch: SolidFetc
     return records
         .filter((r): r is SampleRecord => r !== null)
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+}
+
+export type ExistingPlate =
+    | { source: 'upload'; scan: PreviousScan }
+    | { source: 'sample'; sample: SampleRecord }
+
+/**
+ * Checks both places a plate could already live in the CURRENT pod: raw manifest uploads
+ * (labscan/, plus any other container the caller is about to write into — "Upload to Solid Pod"
+ * lets the operator paste an arbitrary file URL, so the canonical labscan/ folder alone can miss
+ * earlier uploads made to a different path) and structured Sample records (labscan/samples/,
+ * always canonical — Share a Sample never lets the path vary). Pod-scoped only — doesn't care
+ * whether the existing record was added by this same LabScan session, another device, or arrived
+ * via some other out-of-band transfer into the pod.
+ */
+export async function findExistingPlate(
+    plateBarcode: string,
+    storageRoot: string,
+    solidFetch: SolidFetch,
+    additionalScanContainerUrls: string[] = [],
+): Promise<ExistingPlate | null> {
+    const scanContainerUrls = [...new Set(
+        [defaultLabscanContainer(storageRoot), ...additionalScanContainerUrls].map(normalizeContainerUrl),
+    )]
+
+    // A container that has never been written to yet (e.g. a brand-new pod, or a one-off path
+    // pasted into "Upload to Solid Pod" that hasn't been used before) doesn't exist — treat that
+    // the same as "no scans there yet" rather than letting the 404 abort the whole check.
+    const listScansLeniently = async (containerUrl: string): Promise<PreviousScan[]> => {
+        try {
+            return await listPreviousScans(containerUrl, solidFetch)
+        } catch {
+            return []
+        }
+    }
+
+    const [scanLists, samples] = await Promise.all([
+        Promise.all(scanContainerUrls.map(listScansLeniently)),
+        listOwnSamples(defaultSamplesContainer(storageRoot), solidFetch),
+    ])
+    const scans = scanLists.flat()
+
+    const matchedSample = findPlateBarcodeMatch(plateBarcode, samples)
+    if (matchedSample) return { source: 'sample', sample: matchedSample }
+
+    const matchedScan = findPlateBarcodeMatch(plateBarcode, scans)
+    if (matchedScan) return { source: 'upload', scan: matchedScan }
+
+    return null
 }

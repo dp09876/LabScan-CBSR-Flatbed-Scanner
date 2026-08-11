@@ -289,6 +289,7 @@ export default function App() {
             loginToSolid={loginToSolid}
             initialWells={pendingSampleWells}
             plateFormat={plateFormat}
+            solidFilePath={solidFilePath}
         />
     }
     if (page === 'received-samples') {

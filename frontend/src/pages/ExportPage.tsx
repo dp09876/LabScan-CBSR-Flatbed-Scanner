@@ -1,10 +1,13 @@
+import { useState } from 'react'
 import { getDefaultSession } from '@inrupt/solid-client-authn-browser'
 import {
+    discoverSolidProfile,
     registerLabscanContainerInPublicTypeIndex,
     uploadScanToSolid,
     type ScanResult,
     type UploadedScanFiles,
 } from '../lib/solidLabscan'
+import { findExistingPlate, type ExistingPlate } from '../lib/sampleRecords'
 import {
     exportBaseFromInput,
     getDefaultExportFileName,
@@ -19,6 +22,13 @@ import {
     getSolidStatusColor,
 } from '../lib/solidUi'
 import type { SetPage } from '../types'
+
+function describeExistingPlate(existing: ExistingPlate): string {
+    if (existing.source === 'sample') {
+        return `already shared as a Sample record on ${existing.sample.createdAt.toLocaleString()}`
+    }
+    return `already uploaded via Upload Scan to Solid${existing.scan.createdAt ? ` on ${new Date(existing.scan.createdAt).toLocaleString()}` : ''}`
+}
 
 type ExportPageProps = {
     setPage: SetPage
@@ -79,6 +89,7 @@ export function ExportPage({
     startNewScanFromExport,
     onShareSample,
 }: ExportPageProps) {
+        const [duplicateWarning, setDuplicateWarning] = useState<ExistingPlate | null>(null)
 
         const successResults = scanResults.filter(r => r.status === 'success')
         const errorResults = scanResults.filter(r => r.status === 'error')
@@ -114,7 +125,7 @@ export function ExportPage({
             URL.revokeObjectURL(url)
         }
 
-        const uploadToSolid = async () => {
+        const uploadToSolid = async (skipDuplicateCheck = false) => {
             if (!solidWebId) {
                 setSolidUploadStatus('Please log in to Solid first.')
                 return
@@ -143,8 +154,25 @@ export function ExportPage({
                     setSolidUploadStatus('Solid session expired. Please log in again.')
                     return
                 }
-
+                const solidFetch = session.fetch as typeof fetch
                 const uploadTarget = getSolidUploadTarget(solidFilePath, exportBaseName)
+
+                if (plateBarcode.trim() && !skipDuplicateCheck) {
+                    const profile = await discoverSolidProfile(solidWebId, solidFetch)
+                    const existing = await findExistingPlate(
+                        plateBarcode.trim(),
+                        profile.storages[0],
+                        solidFetch,
+                        [uploadTarget.containerUrl],
+                    )
+                    if (existing) {
+                        setDuplicateWarning(existing)
+                        setSolidUploadStatus('')
+                        return
+                    }
+                }
+                setDuplicateWarning(null)
+
                 saveSolidFilePath(solidFilePath.trim())
 
                 const timestamp = getLocalTimestampInfo()
@@ -162,14 +190,14 @@ export function ExportPage({
                     timestamp,
                     csvContent: makeCsvContent(scanResults, plateBarcode, timestamp),
                     jsonContent: makeJsonContent(scanResults, { projectName, scannerName, plateBarcode }, timestamp),
-                }, session.fetch as typeof fetch)
+                }, solidFetch)
 
                 setSolidUploadedFiles(uploadedFiles)
 
                 const typeIndexResult = await registerLabscanContainerInPublicTypeIndex(
                     solidWebId,
                     uploadTarget.containerUrl,
-                    session.fetch as typeof fetch,
+                    solidFetch,
                 )
 
                 setSolidTypeIndexStatus({
@@ -370,7 +398,7 @@ export function ExportPage({
                         </p>
 
                         <button
-                            onClick={uploadToSolid}
+                            onClick={() => uploadToSolid()}
                             disabled={!solidWebId}
                             style={{
                                 background: solidWebId ? '#00e5b0' : '#333',
@@ -385,6 +413,26 @@ export function ExportPage({
                         >
                             Upload to Solid Pod
                         </button>
+
+                        {duplicateWarning && (
+                            <div style={{ background: '#3a2a10', border: '1px solid #a86b0e', borderRadius: '8px', padding: '1rem', marginBottom: '1rem' }}>
+                                <p style={{ color: '#ffcf7f', fontSize: '0.85rem', marginBottom: '0.75rem' }}>
+                                    A plate with barcode "{plateBarcode.trim()}" {describeExistingPlate(duplicateWarning)} in this Pod.
+                                </p>
+                                <button
+                                    onClick={() => { setDuplicateWarning(null); uploadToSolid(true) }}
+                                    style={{ background: '#ffcf7f', color: '#000', border: 'none', padding: '0.5rem 1rem', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold', marginRight: '0.75rem' }}
+                                >
+                                    Upload anyway
+                                </button>
+                                <button
+                                    onClick={() => setDuplicateWarning(null)}
+                                    style={{ background: 'transparent', color: '#aaa', border: '1px solid #555', padding: '0.5rem 1rem', borderRadius: '6px', cursor: 'pointer' }}
+                                >
+                                    Cancel
+                                </button>
+                            </div>
+                        )}
 
                         {solidUploadStatus && (
                             <p style={{ color: solidUploadStatus.includes('successfully') ? '#00e5b0' : '#ff4d6a', fontSize: '0.85rem' }}>

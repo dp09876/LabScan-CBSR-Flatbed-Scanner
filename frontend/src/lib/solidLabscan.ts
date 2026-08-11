@@ -73,6 +73,7 @@ export type PreviousScan = {
     createdAt?: string
     csv?: string
     json?: string
+    plateBarcode?: string
 }
 
 const SOLID_OIDC_ISSUER = 'http://www.w3.org/ns/solid/terms#oidcIssuer'
@@ -353,6 +354,7 @@ export async function listPreviousScans(containerUrl: string, solidFetch: SolidF
                     createdAt: typeof manifest.dateCreated === 'string' ? manifest.dateCreated : undefined,
                     csv: firstContentUrl(manifest.distribution, 'text/csv'),
                     json: firstContentUrl(manifest.distribution, 'application/json'),
+                    plateBarcode: typeof manifest.labscanPlateBarcode === 'string' ? manifest.labscanPlateBarcode : undefined,
                 }
             } catch {
                 return null
@@ -362,6 +364,17 @@ export async function listPreviousScans(containerUrl: string, solidFetch: SolidF
 
     return scans.filter((scan): scan is PreviousScan => scan !== null)
         .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+}
+
+/** Finds the first candidate whose plateBarcode matches the scanned plate's (exact, after trim).
+ * Works against any shape carrying a plateBarcode — e.g. PreviousScan[] or SampleRecord[]. */
+export function findPlateBarcodeMatch<T extends { plateBarcode?: string }>(
+    plateBarcode: string,
+    candidates: T[],
+): T | null {
+    const target = plateBarcode.trim()
+    if (!target) return null
+    return candidates.find((candidate) => candidate.plateBarcode?.trim() === target) ?? null
 }
 
 function buildManifest(input: ScanUploadInput, urls: { csv: string; json: string }) {

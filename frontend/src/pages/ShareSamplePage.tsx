@@ -8,11 +8,13 @@ import {
 import {
     createSampleRecord,
     defaultSamplesContainer,
+    findExistingPlate,
     LABSCAN_SAMPLE,
     wellFromScanResult,
+    type ExistingPlate,
     type SampleRecord,
 } from '../lib/sampleRecords'
-import { makeCsvContent } from '../lib/exportFiles'
+import { getSolidUploadTarget, isHttpUrl, makeCsvContent } from '../lib/exportFiles'
 import { grantReadAccess } from '../lib/sampleAccess'
 import { buildSampleSharedAnnounce, discoverInbox, announceToInbox } from '../lib/sampleInbox'
 import { getErrorMessage, openAuthenticatedResource } from '../lib/solidUi'
@@ -24,12 +26,23 @@ type ShareSamplePageProps = {
     loginToSolid: () => Promise<void>
     initialWells: ScanResult[] | null
     plateFormat: string
+    /** The free-text URL from "Upload to Solid Pod" (Export page), if any was ever set — that
+     * feature lets an operator write raw scans to an arbitrary path, so the duplicate check here
+     * needs to know about it too, not just the app's canonical labscan/ folder. */
+    solidFilePath?: string
 }
 
 type GrantResult = { label: string; webId: string; outcome: string; ok: boolean }
 type NotifyResult = { label: string; webId: string; outcome: string; ok: boolean }
 
-export function ShareSamplePage({ setPage, solidWebId, loginToSolid, initialWells, plateFormat }: ShareSamplePageProps) {
+function describeExistingPlate(existing: ExistingPlate): string {
+    if (existing.source === 'sample') {
+        return `already shared as a Sample record on ${existing.sample.createdAt.toLocaleString()}`
+    }
+    return `already uploaded via Upload Scan to Solid${existing.scan.createdAt ? ` on ${new Date(existing.scan.createdAt).toLocaleString()}` : ''}`
+}
+
+export function ShareSamplePage({ setPage, solidWebId, loginToSolid, initialWells, plateFormat, solidFilePath }: ShareSamplePageProps) {
     const wells = initialWells ?? []
     const decodedCount = wells.filter((w) => w.status === 'success').length
     const plateId = wells[0]?.plateId || 'Plate_1'
@@ -46,8 +59,9 @@ export function ShareSamplePage({ setPage, solidWebId, loginToSolid, initialWell
     const [mintedSample, setMintedSample] = useState<SampleRecord | null>(null)
     const [grantResults, setGrantResults] = useState<GrantResult[]>([])
     const [notifyResults, setNotifyResults] = useState<NotifyResult[]>([])
+    const [duplicateWarning, setDuplicateWarning] = useState<ExistingPlate | null>(null)
 
-    const prepareForShipment = async () => {
+    const prepareForShipment = async (skipDuplicateCheck = false) => {
         if (!solidWebId) {
             setStatus('Please log in to Solid first.')
             return
@@ -79,6 +93,24 @@ export function ShareSamplePage({ setPage, solidWebId, loginToSolid, initialWell
 
             const profile = await discoverSolidProfile(solidWebId, solidFetch)
             const containerUrl = defaultSamplesContainer(profile.storages[0])
+
+            if (plateBarcode.trim() && !skipDuplicateCheck) {
+                const additionalScanContainerUrls = solidFilePath && isHttpUrl(solidFilePath)
+                    ? [getSolidUploadTarget(solidFilePath, 'scan').containerUrl]
+                    : []
+                const existing = await findExistingPlate(
+                    plateBarcode.trim(),
+                    profile.storages[0],
+                    solidFetch,
+                    additionalScanContainerUrls,
+                )
+                if (existing) {
+                    setDuplicateWarning(existing)
+                    setStatus('')
+                    return
+                }
+            }
+            setDuplicateWarning(null)
 
             const sample = await createSampleRecord(
                 {
@@ -277,7 +309,7 @@ export function ShareSamplePage({ setPage, solidWebId, loginToSolid, initialWell
                         </div>
 
                         <button
-                            onClick={prepareForShipment}
+                            onClick={() => prepareForShipment()}
                             disabled={busy}
                             style={{
                                 background: busy ? '#333' : '#00e5b0',
@@ -288,6 +320,26 @@ export function ShareSamplePage({ setPage, solidWebId, loginToSolid, initialWell
                         >
                             {busy ? 'Preparing…' : 'Prepare for shipment'}
                         </button>
+
+                        {duplicateWarning && (
+                            <div style={{ background: '#3a2a10', border: '1px solid #a86b0e', borderRadius: '8px', padding: '1rem', marginBottom: '1rem' }}>
+                                <p style={{ color: '#ffcf7f', fontSize: '0.85rem', marginBottom: '0.75rem' }}>
+                                    A plate with barcode "{plateBarcode.trim()}" {describeExistingPlate(duplicateWarning)} in this Pod.
+                                </p>
+                                <button
+                                    onClick={() => { setDuplicateWarning(null); prepareForShipment(true) }}
+                                    style={{ background: '#ffcf7f', color: '#000', border: 'none', padding: '0.5rem 1rem', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold', marginRight: '0.75rem' }}
+                                >
+                                    Add anyway
+                                </button>
+                                <button
+                                    onClick={() => setDuplicateWarning(null)}
+                                    style={{ background: 'transparent', color: '#aaa', border: '1px solid #555', padding: '0.5rem 1rem', borderRadius: '6px', cursor: 'pointer' }}
+                                >
+                                    Cancel
+                                </button>
+                            </div>
+                        )}
 
                         {status && (
                             <p style={{ color: status.includes('successfully') ? '#00e5b0' : '#ff4d6a', fontSize: '0.85rem' }}>
