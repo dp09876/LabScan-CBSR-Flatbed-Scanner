@@ -22,7 +22,10 @@ export function ScannerPage({ setPage, scannerName, setScannerName, availableSca
             throw new Error('Scanner discovery failed')
         }
         const data = await resp.json()
-        return Array.isArray(data.scanners) ? data.scanners : []
+        return {
+            scanners: Array.isArray(data.scanners) ? data.scanners : [],
+            warning: typeof data.warning === 'string' ? data.warning : '',
+        }
     }
 
         return (
@@ -38,12 +41,12 @@ export function ScannerPage({ setPage, scannerName, setScannerName, availableSca
                                 e.preventDefault()
                                 setScannerError('')
                                 try {
-                                    const scanners = await fetchScanners()
+                                    const { scanners, warning } = await fetchScanners()
                                     setAvailableScanners(scanners)
                                     setShowScannerList(false)
                                     setScannerName(scanners[0] || '')
                                     if (!scanners.length || isDemoScanner(scanners[0])) {
-                                        setScannerError('No physical scanner was detected.')
+                                        setScannerError(warning || 'No physical scanner was detected.')
                                     }
                                 } catch (error) {
                                     console.error(error)
@@ -60,11 +63,11 @@ export function ScannerPage({ setPage, scannerName, setScannerName, availableSca
                             onClick={async () => {
                                 setScannerError('')
                                 try {
-                                    const scanners = await fetchScanners()
+                                    const { scanners, warning } = await fetchScanners()
                                     setAvailableScanners(scanners)
                                     setShowScannerList(true)
                                     if (!scanners.length || isDemoScanner(scanners[0])) {
-                                        setScannerError('No physical scanner was detected.')
+                                        setScannerError(warning || 'No physical scanner was detected.')
                                     }
                                 } catch (error) {
                                     console.error(error)

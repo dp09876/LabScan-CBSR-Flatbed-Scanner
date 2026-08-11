@@ -7,7 +7,9 @@ no-op on non-Windows.
 """
 
 import os
+import platform
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -28,7 +30,25 @@ def _run_scanimage(args, timeout):
     )
 
 
+def is_scanimage_available():
+    return shutil.which('scanimage') is not None
+
+
+def install_hint():
+    """Platform-specific instructions for installing the `scanimage` CLI."""
+    system = platform.system()
+    if system == 'Darwin':
+        return 'Install it with `brew install sane-backends`, then verify with `scanimage -L`.'
+    if system == 'Linux':
+        return 'Install it with `sudo apt install sane-utils` (or your distro\'s equivalent), then verify with `scanimage -L`.'
+    return 'Install `sane-backends` for your OS, then verify with `scanimage -L`.'
+
+
 def list_sane_scanners():
+    if not is_scanimage_available():
+        print('[DEBUG] SANE scanner discovery unavailable: scanimage not found on PATH')
+        return []
+
     try:
         result = _run_scanimage(['-L'], timeout=15)
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:

@@ -2,6 +2,7 @@ import time
 import random
 import threading
 import os
+import platform
 import tempfile
 import csv
 import json
@@ -16,6 +17,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from scanner_profiles import get_default_scan_dpis
+import scanner_ica
 import scanner_sane
 
 
@@ -43,6 +45,28 @@ app = Flask(__name__, static_folder=None)
 CORS(app)
 
 
+# Detected once at process start, not re-checked per request: the OS a given
+# machine is running on doesn't change while the app is up. This drives which
+# scanner driver(s) are even attempted, so macOS/Linux never try (and fail)
+# the Windows-only WIA/TWAIN paths, and Windows never shells out to `scanimage`.
+CURRENT_OS = platform.system()  # 'Windows', 'Darwin' (macOS), or 'Linux'
+
+
+def is_windows():
+    return CURRENT_OS == 'Windows'
+
+
+def is_macos():
+    return CURRENT_OS == 'Darwin'
+
+
+def is_linux():
+    return CURRENT_OS == 'Linux'
+
+
+print(f'[DEBUG] Detected OS: {CURRENT_OS}')
+
+
 @app.route('/')
 def home():
     if (FRONTEND_DIST_DIR / 'index.html').exists():
@@ -53,51 +77,96 @@ def home():
 @app.route('/api/scanners')
 def get_scanners():
     scanners = []
-    connected_device_names = get_connected_imaging_device_names()
+    wia_scanners = []
+    warning = None
 
-    # Try WIA first because it can verify that the device is reachable now.
-    # Windows can remember old devices, so every WIA entry is connected before
-    # it is shown to the user.
-    try:
-        wia_scanners = get_connected_wia_scanners(connected_device_names)
-        scanners.extend(sort_scanners_for_autodetect(wia_scanners))
-    except Exception as exc:
-        wia_scanners = []
-        print(f'[DEBUG] WIA scanner discovery failed: {exc}')
+    if is_windows():
+        # Try WIA first because it can verify that the device is reachable
+        # now. Windows can remember old devices, so every WIA entry is
+        # connected before it is shown to the user.
+        connected_device_names = get_connected_imaging_device_names()
+        try:
+            wia_scanners = get_connected_wia_scanners(connected_device_names)
+            scanners.extend(sort_scanners_for_autodetect(wia_scanners))
+        except Exception as exc:
+            print(f'[DEBUG] WIA scanner discovery failed: {exc}')
 
-    # Try TWAIN after WIA. TWAIN source lists often include installed drivers
-    # for scanners that are not plugged in, so use PnP state to filter them
-    # whenever Windows exposes enough information to do so.
-    try:
-        import twain
-        sm = twain.SourceManager(0)
-        twain_scanners = sm.GetSourceList()
-        sm.destroy()
-        if twain_scanners:
-            twain_connected_names = connected_device_names or [
-                scanner_display_name(scanner) for scanner in wia_scanners
-            ]
-            scanners.extend(
-                f'TWAIN: {name}'
-                for name in twain_scanners
-                if is_twain_source_connected(name, twain_connected_names)
+        # Try TWAIN after WIA. TWAIN source lists often include installed
+        # drivers for scanners that are not plugged in, so use PnP state to
+        # filter them whenever Windows exposes enough information to do so.
+        try:
+            import twain
+            sm = twain.SourceManager(0)
+            twain_scanners = sm.GetSourceList()
+            sm.destroy()
+            if twain_scanners:
+                twain_connected_names = connected_device_names or [
+                    scanner_display_name(scanner) for scanner in wia_scanners
+                ]
+                scanners.extend(
+                    f'TWAIN: {name}'
+                    for name in twain_scanners
+                    if is_twain_source_connected(name, twain_connected_names)
+                )
+        except Exception as exc:
+            print(f'[DEBUG] TWAIN scanner discovery failed: {exc}')
+
+    elif is_macos():
+        # Try ICA first: some scanners (several Epson Perfection models,
+        # including the V39/V39 II) have no usable SANE backend on macOS and
+        # are only reachable through Apple's ImageCaptureCore framework via
+        # the `scanline` CLI. Then also try SANE, which still covers
+        # scanners with real macOS SANE backends (e.g. via Homebrew).
+        try:
+            scanners.extend(scanner_ica.list_ica_scanners())
+        except Exception as exc:
+            print(f'[DEBUG] ICA scanner discovery failed: {exc}')
+
+        try:
+            scanners.extend(scanner_sane.list_sane_scanners())
+        except Exception as exc:
+            print(f'[DEBUG] SANE scanner discovery failed: {exc}')
+
+        if not scanners:
+            missing = []
+            if not scanner_ica.is_scanline_available():
+                missing.append(
+                    'scanline (for Epson and other ICA-only scanners) — see backend/README.md')
+            if not scanner_sane.is_scanimage_available():
+                missing.append(
+                    'scanimage (from sane-backends) — ' + scanner_sane.install_hint())
+            if missing:
+                warning = 'No scanner driver found: missing ' + '; '.join(missing)
+
+    elif is_linux():
+        # SANE (via sane-backends' `scanimage` CLI) is the only driver on
+        # Linux, so a missing `scanimage` is worth a specific warning rather
+        # than a silent empty list. Some models (e.g. Epson V39 II) also
+        # need Epson's proprietary epsonscan2 package on top of
+        # sane-backends — see backend/README.md.
+        try:
+            scanners.extend(scanner_sane.list_sane_scanners())
+        except Exception as exc:
+            print(f'[DEBUG] SANE scanner discovery failed: {exc}')
+
+        if not scanners and not scanner_sane.is_scanimage_available():
+            warning = (
+                'No scanner driver found: the `scanimage` CLI (from sane-backends) '
+                'is not installed. ' + scanner_sane.install_hint()
             )
-    except Exception as exc:
-        print(f'[DEBUG] TWAIN scanner discovery failed: {exc}')
 
-    # SANE (Linux/macOS via sane-backends' `scanimage` CLI). No-ops if
-    # `scanimage` isn't installed, mirroring how WIA/TWAIN no-op elsewhere.
-    try:
-        scanners.extend(scanner_sane.list_sane_scanners())
-    except Exception as exc:
-        print(f'[DEBUG] SANE scanner discovery failed: {exc}')
+    else:
+        print(f'[DEBUG] Unsupported OS for scanner discovery: {CURRENT_OS}')
 
     scanners = dedupe_scanners(scanners)
 
     if not scanners:
         scanners = ['Demo Scanner - No physical scanner detected']
 
-    return jsonify({'scanners': scanners})
+    response = {'scanners': scanners}
+    if warning:
+        response['warning'] = warning
+    return jsonify(response)
 
 
 def normalize_device_name(name):
@@ -3924,39 +3993,55 @@ def capture_image(scanner_name, rows=8, cols=12):
             return selected['path']
         return None
 
-    if driver == 'WIA' and device_name:
+    if driver == 'WIA' and device_name and is_windows():
         result = capture_with_driver(capture_image_wia, device_name)
         if result:
             return result
-    if driver == 'TWAIN' and device_name:
+    if driver == 'TWAIN' and device_name and is_windows():
         result = capture_with_driver(capture_image_twain, device_name)
         if result:
             return result
-    if driver == 'SANE' and device_name:
+    if driver == 'ICA' and device_name and is_macos():
+        result = capture_with_driver(scanner_ica.capture_image_ica, device_name)
+        if result:
+            return result
+    if driver == 'SANE' and device_name and (is_macos() or is_linux()):
         result = capture_with_driver(scanner_sane.capture_image_sane, device_name)
         if result:
             return result
 
-    try:
-        result = capture_with_driver(capture_image_wia, scanner_name)
-        if result:
-            return result
-    except Exception as exc:
-        errors.append(f'WIA: {exc}')
+    # Fallback: the scanner name didn't carry a recognized driver prefix.
+    # Only retry with drivers that exist on this OS.
+    if is_windows():
+        try:
+            result = capture_with_driver(capture_image_wia, scanner_name)
+            if result:
+                return result
+        except Exception as exc:
+            errors.append(f'WIA: {exc}')
 
-    try:
-        result = capture_with_driver(capture_image_twain, scanner_name)
-        if result:
-            return result
-    except Exception as exc:
-        errors.append(f'TWAIN: {exc}')
+        try:
+            result = capture_with_driver(capture_image_twain, scanner_name)
+            if result:
+                return result
+        except Exception as exc:
+            errors.append(f'TWAIN: {exc}')
 
-    try:
-        result = capture_with_driver(scanner_sane.capture_image_sane, scanner_name)
-        if result:
-            return result
-    except Exception as exc:
-        errors.append(f'SANE: {exc}')
+    if is_macos():
+        try:
+            result = capture_with_driver(scanner_ica.capture_image_ica, scanner_name)
+            if result:
+                return result
+        except Exception as exc:
+            errors.append(f'ICA: {exc}')
+
+    if is_macos() or is_linux():
+        try:
+            result = capture_with_driver(scanner_sane.capture_image_sane, scanner_name)
+            if result:
+                return result
+        except Exception as exc:
+            errors.append(f'SANE: {exc}')
 
     raise Exception('Scanner capture failed. ' + ' | '.join(errors))
 
