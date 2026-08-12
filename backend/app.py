@@ -13,10 +13,10 @@ from io import StringIO
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, send_file
 from flask_cors import CORS
 
-from scanner_profiles import get_default_scan_dpis
+from scanner_profiles import get_default_scan_dpis, normalize_scanner_name
 import scanner_ica
 import scanner_sane
 
@@ -315,6 +315,8 @@ scan_state = {
     'results': [],
     'done': False,
     'demoMode': False,
+    'glareDetected': False,
+    'glareRegionCount': 0,
 }
 
 DECODE_DMTX_TIMEOUT_MS = int(os.environ.get('LABSCAN_DMTX_TIMEOUT_MS', '80'))
@@ -332,17 +334,6 @@ DECODE_QUICK_PROBE_BUDGET_SECONDS = float(os.environ.get(
     'LABSCAN_QUICK_PROBE_BUDGET_SECONDS', '0.40'))
 DECODE_WORKER_DEFAULT_MAX = int(os.environ.get(
     'LABSCAN_DECODE_WORKER_DEFAULT_MAX', '8'))
-FAST_RETRY_ENABLED = os.environ.get(
-    'LABSCAN_FAST_RETRY_ENABLED', '1').strip().lower() not in (
-        '0', 'false', 'no')
-FAST_RETRY_MAX_WELLS = int(os.environ.get(
-    'LABSCAN_FAST_RETRY_MAX_WELLS', '12'))
-FAST_RETRY_MAX_CROPS = int(os.environ.get(
-    'LABSCAN_FAST_RETRY_MAX_CROPS', '10'))
-FAST_RETRY_WELL_BUDGET_SECONDS = float(os.environ.get(
-    'LABSCAN_FAST_RETRY_WELL_BUDGET_SECONDS', '4.0'))
-FAST_RETRY_TOTAL_BUDGET_SECONDS = float(os.environ.get(
-    'LABSCAN_FAST_RETRY_TOTAL_BUDGET_SECONDS', '4'))
 DECODE_TIMING_ENABLED = os.environ.get(
     'LABSCAN_DEBUG_TIMING', '1').strip().lower() not in ('0', 'false', 'no')
 DECODE_SLOW_LOG_SECONDS = float(
@@ -355,6 +346,12 @@ SCAN_QUALITY_SHARPNESS_WARNING = float(
 ALLOW_DUPLICATE_BARCODES = os.environ.get(
     'LABSCAN_ALLOW_DUPLICATE_BARCODES', ''
 ).strip().lower() in ('1', 'true', 'yes')
+CALIBRATION_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'calibration')
+GLARE_DETECTION_THRESHOLD = int(
+    os.environ.get('LABSCAN_GLARE_THRESHOLD', '250'))
+GLARE_MIN_BLOB_AREA = int(
+    os.environ.get('LABSCAN_GLARE_MIN_BLOB_AREA', '40'))
 
 
 def get_configured_env_var(name):
@@ -403,7 +400,9 @@ def start_scan():
     global scan_state
     scan_state = {'running': True, 'progress': 0,
                   'message': f'Received scanner name: "{scanner_name}"', 'results': [], 'done': False,
-                  'demoMode': False}
+                  'demoMode': False, 'glareDetected': False, 'glareRegionCount': 0,
+                  'imageReady': False, 'imageUpdatedAt': 0, 'wellRects': [],
+                  'imageWidth': 0, 'imageHeight': 0}
 
     thread = threading.Thread(target=run_scan, args=(
         rows, cols, row_labels, scanner_name))
@@ -416,6 +415,58 @@ def start_scan():
 @app.route('/api/scan/progress')
 def scan_progress():
     return jsonify(scan_state)
+
+
+@app.route('/api/scan/image')
+def scan_image():
+    path = scan_state.get('imagePath')
+    if not path or not os.path.isfile(path):
+        return jsonify({'error': 'no image available'}), 404
+    return send_file(path, mimetype='image/jpeg')
+
+
+@app.route('/api/calibration/reference', methods=['POST'])
+def capture_calibration_reference():
+    """
+    Capture the current, empty plate bed as this scanner's ambient-light
+    reference frame. Scan the bed empty (no plate) under the lighting the
+    scanner will actually be used in, then call this once — subsequent
+    scans flat-field against this real background instead of guessing one
+    from each individual scan. Re-run it whenever the room lighting setup
+    changes materially.
+    """
+    import cv2
+
+    data = request.json or {}
+    scanner_name = data.get('scanner', '')
+    if not scanner_name:
+        return jsonify({'success': False, 'error': 'scanner is required'}), 400
+
+    try:
+        image_path = capture_image(scanner_name, 8, 12)
+        gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            raise Exception(f'Could not load captured image: {image_path}')
+        save_reference_frame(scanner_name, gray)
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+    return jsonify({
+        'success': True,
+        'referencePath': reference_frame_path(scanner_name),
+    })
+
+
+@app.route('/api/calibration/reference', methods=['DELETE'])
+def clear_calibration_reference():
+    scanner_name = request.args.get('scanner', '')
+    if not scanner_name:
+        return jsonify({'success': False, 'error': 'scanner is required'}), 400
+
+    path = reference_frame_path(scanner_name)
+    if os.path.isfile(path):
+        os.remove(path)
+    return jsonify({'success': True})
 
 
 # ── Image preprocessing (ported from dmscanlib's Image::applyFilters) ──────────
@@ -484,10 +535,15 @@ def normalize_illumination(gray_np):
         corrected)
 
 
-def normalize_full_image_for_detection(gray_np):
+def normalize_full_image_for_detection(gray_np, scanner_name=None):
     """
     Full-bed version of illumination correction. Keeps the original dimensions so
     detected barcode coordinates still map directly to the source image.
+
+    When a calibration reference frame exists for this scanner (an empty-bed
+    scan captured under current ambient lighting via the calibration route),
+    it's used as the real background instead of the blind Gaussian-blur
+    estimate — see flat_field_with_reference().
     """
     import cv2
 
@@ -497,6 +553,13 @@ def normalize_full_image_for_detection(gray_np):
     if len(gray_np.shape) == 3:
         gray_np = cv2.cvtColor(gray_np, cv2.COLOR_BGR2GRAY)
 
+    if scanner_name:
+        reference = load_reference_frame(scanner_name)
+        if reference is not None:
+            corrected = flat_field_with_reference(gray_np, reference)
+            if corrected is not None:
+                return corrected
+
     h, w = gray_np.shape[:2]
     sigma = max(31, int(min(h, w) * 0.025))
     background = cv2.GaussianBlur(gray_np, (0, 0), sigmaX=sigma, sigmaY=sigma)
@@ -504,6 +567,199 @@ def normalize_full_image_for_detection(gray_np):
     corrected = stretch_contrast(corrected, 0.4, 99.7)
     return cv2.createCLAHE(clipLimit=1.8, tileGridSize=(12, 12)).apply(
         corrected)
+
+
+# ── Ambient-light correction: reference frame, directional gradients, glare ──
+
+def reference_frame_path(scanner_name):
+    key = normalize_scanner_name(scanner_name) or 'default'
+    return os.path.join(CALIBRATION_DIR, f'{key}_reference.png')
+
+
+def load_reference_frame(scanner_name):
+    """
+    Load a previously captured empty-bed reference scan for this scanner, if
+    one exists. Returns None when uncalibrated so callers fall back to the
+    blind self-referential estimate.
+    """
+    import cv2
+
+    path = reference_frame_path(scanner_name)
+    if not os.path.isfile(path):
+        return None
+    return cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+
+
+def save_reference_frame(scanner_name, gray_np):
+    import cv2
+
+    os.makedirs(CALIBRATION_DIR, exist_ok=True)
+    cv2.imwrite(reference_frame_path(scanner_name), gray_np)
+
+
+def flat_field_with_reference(gray_np, reference_np):
+    """
+    Divide out a real captured background (an empty-bed scan under current
+    ambient lighting) instead of a blurred estimate of the same image. This
+    corrects fixed-pattern effects a self-referential blur cannot — a steady
+    directional gradient from a window/lamp near the scanner, dust, etc.
+    """
+    import cv2
+
+    if reference_np is None:
+        return None
+    if reference_np.shape != gray_np.shape:
+        reference_np = cv2.resize(
+            reference_np, (gray_np.shape[1], gray_np.shape[0]),
+            interpolation=cv2.INTER_AREA)
+
+    background = cv2.GaussianBlur(reference_np, (0, 0), sigmaX=9, sigmaY=9)
+    corrected = cv2.divide(gray_np, background, scale=128)
+    corrected = stretch_contrast(corrected, 0.4, 99.7)
+    return cv2.createCLAHE(clipLimit=1.8, tileGridSize=(12, 12)).apply(
+        corrected)
+
+
+def estimate_background_plane(gray_np):
+    """
+    Fit a low-order polynomial surface to the image and use it as the
+    illumination background. Ambient light hitting the bed from one side or
+    directly above tends to produce a roughly linear/quadratic gradient
+    across the plate, which a single-sigma Gaussian blur (built for the
+    scanner's own more radial/uniform light) can leave partially uncorrected.
+    """
+    import cv2
+    import numpy as np
+
+    h, w = gray_np.shape[:2]
+
+    # Fit on a small downsampled grid — a plane/quadric needs very few points
+    # and this keeps the least-squares solve cheap.
+    grid_h, grid_w = 24, 24
+    small = cv2.resize(gray_np, (grid_w, grid_h), interpolation=cv2.INTER_AREA)
+
+    ys, xs = np.mgrid[0:grid_h, 0:grid_w]
+    xs = xs.astype(np.float64).ravel() / max(1, grid_w - 1)
+    ys = ys.astype(np.float64).ravel() / max(1, grid_h - 1)
+    zs = small.astype(np.float64).ravel()
+
+    # Quadratic surface: z = a*x^2 + b*y^2 + c*x*y + d*x + e*y + f
+    design = np.stack(
+        [xs ** 2, ys ** 2, xs * ys, xs, ys, np.ones_like(xs)], axis=1)
+    coeffs, _, _, _ = np.linalg.lstsq(design, zs, rcond=None)
+
+    full_ys, full_xs = np.mgrid[0:h, 0:w]
+    full_xs = full_xs.astype(np.float64) / max(1, w - 1)
+    full_ys = full_ys.astype(np.float64) / max(1, h - 1)
+    plane = (
+        coeffs[0] * full_xs ** 2 + coeffs[1] * full_ys ** 2
+        + coeffs[2] * full_xs * full_ys
+        + coeffs[3] * full_xs + coeffs[4] * full_ys + coeffs[5]
+    )
+    plane = np.clip(plane, 1, 255).astype(np.uint8)
+    return plane
+
+
+def normalize_illumination_planar(gray_np):
+    """
+    Planar/quadric-background variant of normalize_illumination, for strong
+    directional ambient-light gradients that a Gaussian-blur background
+    estimate handles poorly.
+    """
+    import cv2
+
+    gray_np = normalize_decode_input(gray_np)
+    if gray_np is None:
+        return None
+
+    background = estimate_background_plane(gray_np)
+    corrected = cv2.divide(gray_np, background, scale=128)
+    corrected = stretch_contrast(corrected, 0.5, 99.5)
+    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(
+        corrected)
+
+
+def detect_glare_regions(gray_np, threshold=None, min_area=None):
+    """
+    Find localized near-saturated blobs (specular glare from an overhead
+    ambient light reflecting off the glossy plate/wells). Flat-fielding
+    can't recover detail already clipped to ~255, so this exists to flag
+    the condition and drive a corrective variant, not to undo it.
+    """
+    import cv2
+
+    threshold = GLARE_DETECTION_THRESHOLD if threshold is None else threshold
+    min_area = GLARE_MIN_BLOB_AREA if min_area is None else min_area
+
+    if gray_np is None or gray_np.size == 0:
+        return False, []
+
+    _, bright_mask = cv2.threshold(
+        gray_np, threshold, 255, cv2.THRESH_BINARY)
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
+        bright_mask, connectivity=8)
+
+    blobs = []
+    for label in range(1, num_labels):
+        area = stats[label, cv2.CC_STAT_AREA]
+        if area < min_area:
+            continue
+        blobs.append({
+            'x': int(stats[label, cv2.CC_STAT_LEFT]),
+            'y': int(stats[label, cv2.CC_STAT_TOP]),
+            'width': int(stats[label, cv2.CC_STAT_WIDTH]),
+            'height': int(stats[label, cv2.CC_STAT_HEIGHT]),
+            'area': int(area),
+            'centroid': (float(centroids[label][0]), float(centroids[label][1])),
+        })
+
+    return len(blobs) > 0, blobs
+
+
+def reduce_glare(gray_np, glare_blobs=None):
+    """
+    Locally tone down detected glare blobs so they stop dominating adaptive
+    thresholding/CLAHE elsewhere in the crop. Does not attempt to recover
+    detail already clipped by saturation.
+    """
+    import cv2
+    import numpy as np
+
+    if gray_np is None or gray_np.size == 0:
+        return gray_np
+
+    if glare_blobs is None:
+        _, glare_blobs = detect_glare_regions(gray_np)
+    if not glare_blobs:
+        return gray_np
+
+    mask = np.zeros(gray_np.shape, dtype=np.uint8)
+    for blob in glare_blobs:
+        x, y, w, h = blob['x'], blob['y'], blob['width'], blob['height']
+        pad = max(2, int(max(w, h) * 0.25))
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1 = min(gray_np.shape[1], x + w + pad)
+        y1 = min(gray_np.shape[0], y + h + pad)
+        mask[y0:y1, x0:x1] = 255
+    mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=3, sigmaY=3)
+
+    # A pure gamma curve is an identity map at 255 (already-saturated glare
+    # pixels stay 255), so scale toward the image's own non-glare brightness
+    # level first, then gamma-shape the result.
+    non_glare_level = float(np.median(gray_np[mask < 32])) if np.any(
+        mask < 32) else 128.0
+    scale_factor = min(1.0, max(0.35, non_glare_level / 255.0))
+    scaled = gray_np.astype(np.float32) * scale_factor
+    gamma_corrected = np.power(
+        np.clip(scaled, 0, 255) / 255.0, 1.6) * 255.0
+    gamma_corrected = np.clip(gamma_corrected, 0, 255).astype(np.uint8)
+
+    alpha = mask.astype(np.float32) / 255.0
+    blended = (
+        gray_np.astype(np.float32) * (1 - alpha)
+        + gamma_corrected.astype(np.float32) * alpha
+    )
+    return np.clip(blended, 0, 255).astype(np.uint8)
 
 
 def deblur_motion(gray_np, length=5, axis='x', noise=0.018):
@@ -769,6 +1025,13 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
     if illum is None:
         illum = well_gray_np
     illum_processed = preprocess_well(illum)
+    illum_planar = normalize_illumination_planar(well_gray_np)
+    if illum_planar is None:
+        illum_planar = illum
+    has_glare, glare_blobs = detect_glare_regions(well_gray_np)
+    glare_reduced = (
+        reduce_glare(well_gray_np, glare_blobs) if has_glare else well_gray_np
+    )
     clahe = cv2.createCLAHE(
         clipLimit=2.0, tileGridSize=(4, 4)).apply(well_gray_np)
     clahe_strong = cv2.createCLAHE(
@@ -810,6 +1073,8 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
         clahe,
         otsu,
         illum,
+        illum_planar,
+        glare_reduced,
         processed,
         illum_processed,
         clahe_strong,
@@ -3056,175 +3321,6 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
         }
 
 
-def build_targeted_retry_variants(crops):
-    """Build a small, bounded recovery set for the four-second retry."""
-    import cv2
-    import numpy as np
-
-    variants = []
-    seen = set()
-
-    def add(image):
-        image = normalize_decode_input(image)
-        if image is None:
-            return
-        key = (image.shape, image.tobytes()[:96], image.tobytes()[-96:])
-        if key in seen:
-            return
-        seen.add(key)
-        variants.append(image.copy())
-
-    for crop in crops[:3]:
-        crop = normalize_decode_input(crop)
-        if crop is None:
-            continue
-
-        add(crop)
-        h, w = crop.shape[:2]
-        for ratio in (0.15, 0.25):
-            border = max(8, int(min(h, w) * ratio))
-            add(cv2.copyMakeBorder(
-                crop,
-                border,
-                border,
-                border,
-                border,
-                cv2.BORDER_CONSTANT,
-                value=255,
-            ))
-
-        enhanced = cv2.createCLAHE(
-            clipLimit=2.5, tileGridSize=(4, 4)).apply(crop)
-        threshold = max(35, float(np.percentile(enhanced, 62)))
-        mask = (enhanced >= threshold).astype('uint8') * 255
-        mask = cv2.morphologyEx(
-            mask,
-            cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
-            iterations=1,
-        )
-        contours, _ = cv2.findContours(
-            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        candidates = []
-        for contour in contours:
-            x, y, width, height = cv2.boundingRect(contour)
-            area_ratio = (width * height) / max(1, w * h)
-            squareness = min(width, height) / max(1, max(width, height))
-            if 0.08 <= area_ratio <= 0.90 and squareness >= 0.55:
-                center_distance = abs((x + width / 2) - w / 2) + abs(
-                    (y + height / 2) - h / 2)
-                candidates.append((
-                    area_ratio * squareness / (1 + center_distance),
-                    contour,
-                ))
-
-        if candidates:
-            contour = max(candidates, key=lambda item: item[0])[1]
-            warped = warp_quad(crop, cv2.boxPoints(cv2.minAreaRect(contour)),
-                               output_side=128)
-            if warped is not None:
-                add(warped)
-                border = 24
-                add(cv2.copyMakeBorder(
-                    warped,
-                    border,
-                    border,
-                    border,
-                    border,
-                    cv2.BORDER_CONSTANT,
-                    value=255,
-                ))
-
-    return variants[:FAST_RETRY_MAX_CROPS]
-
-
-def fast_retry_failed_well(image_for_plate, layout, fallback_contour,
-                           rows, cols, row_labels, plate_id, plate_index,
-                           row_idx, col_idx):
-    """
-    Short second pass for wells that failed the normal decode.
-
-    This stays bounded and reuses the current crop generator. It is meant to
-    catch occasional timing/crop-order misses without a slow full rescue pass.
-    """
-    position = f"{row_labels[row_idx]}{col_idx + 1}"
-
-    try:
-        if fallback_contour:
-            crops = crop_well_variants(
-                image_for_plate,
-                row_idx,
-                col_idx,
-                rows,
-                cols,
-                layout
-            )
-        else:
-            if (row_idx, col_idx) not in layout:
-                return None
-
-            crops = crop_barcode_variants_from_layout(
-                image_for_plate,
-                row_idx,
-                col_idx,
-                rows,
-                cols,
-                layout
-            )
-
-        started_at = time.monotonic()
-        crops = build_targeted_retry_variants(crops)
-
-        for crop_idx, crop in enumerate(crops):
-            remaining = FAST_RETRY_TOTAL_BUDGET_SECONDS - (
-                time.monotonic() - started_at
-            )
-            if remaining <= 0:
-                break
-
-            barcode = decode_well(
-                crop,
-                label=f'{plate_id} {position} fast-retry crop {crop_idx}',
-                budget_seconds=min(
-                    FAST_RETRY_WELL_BUDGET_SECONDS,
-                    remaining
-                )
-            )
-            if barcode:
-                return {
-                    'plateId': plate_id,
-                    'plateIndex': plate_index,
-                    'position': position,
-                    'row': row_idx,
-                    'col': col_idx,
-                    'status': 'success',
-                    'barcode': barcode,
-                    'sampleName': f'Sample {barcode}',
-                    'sampleType': 'Unknown',
-                    'decodeSource': 'fast-retry',
-                }
-
-    except Exception as e:
-        print(f'[DEBUG] Fast retry error for {plate_id} {position}: {e}')
-
-    return None
-
-
-def replace_scan_result(results, plate_results_by_id, retry_result):
-    for idx, result in enumerate(results):
-        if (result.get('plateId') == retry_result.get('plateId')
-                and result.get('position') == retry_result.get('position')):
-            results[idx] = retry_result
-            break
-
-    plate_id = retry_result.get('plateId')
-    plate_results = plate_results_by_id.get(plate_id, [])
-    for idx, result in enumerate(plate_results):
-        if result.get('position') == retry_result.get('position'):
-            plate_results[idx] = retry_result
-            break
-
-
 def run_scan(rows, cols, row_labels, scanner_name=''):
     global scan_state
 
@@ -3298,10 +3394,24 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                         f'Could not load scanner image: {image_path}')
 
                 print(f'[DEBUG] full scan image shape: {full_img_raw.shape}')
+
+                preview_image_path = os.path.join(
+                    tempfile.gettempdir(), 'labscan_current_scan.jpg')
+
                 full_img_for_detection = normalize_full_image_for_detection(
-                    full_img_raw)
+                    full_img_raw, scanner_name=scanner_name)
                 if full_img_for_detection is None:
                     full_img_for_detection = full_img_raw
+
+                glare_detected, glare_blobs = detect_glare_regions(
+                    full_img_raw)
+                scan_state['glareDetected'] = glare_detected
+                scan_state['glareRegionCount'] = len(glare_blobs)
+                if glare_detected:
+                    print(
+                        f'[DEBUG] Ambient-light glare detected: '
+                        f'{len(glare_blobs)} region(s)'
+                    )
 
                 detection_img = normalize_plate_for_decoding(
                     full_img_for_detection)
@@ -3366,7 +3476,7 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                     plate_np = prepare_plate(image_path, rows, cols)
                     plate_np = normalize_plate_for_decoding(plate_np)
                     plate_np_for_layout = normalize_full_image_for_detection(
-                        plate_np)
+                        plate_np, scanner_name=scanner_name)
                     if plate_np_for_layout is None:
                         plate_np_for_layout = plate_np
 
@@ -3400,6 +3510,64 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
                     scan_state['message'] = 'Plate ready — decoding wells...'
 
+                if plate_layouts:
+                    try:
+                        preview_plate = plate_layouts[0]
+                        preview_source = preview_plate.get('image', full_img)
+                        preview_layout = preview_plate.get('layout', {})
+                        rects = list(preview_layout.values())
+                        if preview_source is not None and rects:
+                            x1 = min(r[0] for r in rects)
+                            y1 = min(r[1] for r in rects)
+                            x2 = max(r[2] for r in rects)
+                            y2 = max(r[3] for r in rects)
+                            pad_x = int((x2 - x1) * 0.12)
+                            pad_y = int((y2 - y1) * 0.12)
+                            px1, py1, px2, py2 = clamp_rect(
+                                x1 - pad_x, y1 - pad_y, x2 + pad_x, y2 + pad_y,
+                                preview_source.shape[1], preview_source.shape[0]
+                            )
+                            plate_crop_preview = preview_source[py1:py2, px1:px2]
+                            if plate_crop_preview.size:
+                                cv2.imwrite(preview_image_path, plate_crop_preview)
+                                scan_state['imagePath'] = preview_image_path
+                                scan_state['imageReady'] = True
+                                scan_state['imageUpdatedAt'] = time.time()
+
+                                preview_plate_index = preview_plate.get(
+                                    'plateIndex', 0)
+                                preview_plate_id = (
+                                    f'Plate_{preview_plate_index + 1}')
+                                crop_w = px2 - px1
+                                crop_h = py2 - py1
+                                well_rects = []
+                                for (row_idx, col_idx), rect in preview_layout.items():
+                                    rx1, ry1, rx2, ry2 = clamp_rect(
+                                        rect[0] - px1, rect[1] - py1,
+                                        rect[2] - px1, rect[3] - py1,
+                                        crop_w, crop_h,
+                                    )
+                                    row_label = (
+                                        row_labels[row_idx]
+                                        if row_idx < len(row_labels)
+                                        else str(row_idx)
+                                    )
+                                    well_rects.append({
+                                        'plateId': preview_plate_id,
+                                        'row': row_idx,
+                                        'col': col_idx,
+                                        'position': f'{row_label}{col_idx + 1}',
+                                        'x1': rx1, 'y1': ry1,
+                                        'x2': rx2, 'y2': ry2,
+                                    })
+                                scan_state['wellRects'] = well_rects
+                                scan_state['imageWidth'] = crop_w
+                                scan_state['imageHeight'] = crop_h
+                    except Exception as crop_preview_exc:
+                        print(
+                            f'[DEBUG] Failed to save cropped plate preview: '
+                            f'{crop_preview_exc}')
+
             except Exception as e:
                 print(f'[DEBUG] Plate detection error: {e}')
 
@@ -3416,7 +3584,6 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
             decode_workers = get_decode_worker_count(total_to_decode)
             plate_meta = []
             plate_results_by_id = {}
-            plate_decode_context_by_id = {}
             future_to_position = {}
 
             print(
@@ -3443,12 +3610,6 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                         'plateIndex': plate_index,
                     })
                     plate_results_by_id[plate_id] = []
-                    plate_decode_context_by_id[plate_id] = {
-                        'plateIndex': plate_index,
-                        'image': image_for_plate,
-                        'layout': layout,
-                        'fallbackContour': fallback_contour,
-                    }
 
                     for row_idx in range(rows):
                         for col_idx in range(cols):
@@ -3516,59 +3677,6 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                         f'Decoded {completed_wells} of {total_to_decode} '
                         f'wells...'
                     )
-
-            if FAST_RETRY_ENABLED:
-                retry_candidates = [
-                    result for result in results
-                    if result.get('status') != 'success'
-                    and result.get('row') is not None
-                    and result.get('col') is not None
-                ][:FAST_RETRY_MAX_WELLS]
-
-                if retry_candidates:
-                    recovered_count = 0
-                    scan_state['message'] = (
-                        f'Fast retrying {len(retry_candidates)} missed '
-                        'well(s)...'
-                    )
-                    print(
-                        f'[DEBUG] Fast retrying {len(retry_candidates)} '
-                        'failed well(s)'
-                    )
-
-                    for candidate in retry_candidates:
-                        plate_id = candidate.get('plateId')
-                        context = plate_decode_context_by_id.get(plate_id)
-                        if not context:
-                            continue
-
-                        retry_result = fast_retry_failed_well(
-                            context['image'],
-                            context['layout'],
-                            context['fallbackContour'],
-                            rows,
-                            cols,
-                            row_labels,
-                            plate_id,
-                            context['plateIndex'],
-                            candidate['row'],
-                            candidate['col'],
-                        )
-
-                        if retry_result:
-                            replace_scan_result(
-                                results,
-                                plate_results_by_id,
-                                retry_result
-                            )
-                            recovered_count += 1
-
-                    if recovered_count:
-                        print(
-                            f'[DEBUG] Fast retry recovered '
-                            f'{recovered_count} well(s)'
-                        )
-                        scan_state['results'] = results
 
             duplicate_rejections = reject_duplicate_barcodes(results)
             if duplicate_rejections:
@@ -3725,6 +3833,14 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
             scan_state['message'] += (
                 ' Scan quality warning: barcode sharpness was low; '
                 'rescanning may improve unread wells.'
+            )
+
+        if scan_state.get('glareDetected'):
+            scan_state['message'] += (
+                ' Ambient light warning: glare detected on the plate bed '
+                '(likely light shining directly onto the open scanner); '
+                'running a calibration reference scan may improve unread '
+                'wells.'
             )
 
     except Exception as e:
