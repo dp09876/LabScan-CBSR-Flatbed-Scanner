@@ -14,8 +14,58 @@ type ScannerPageProps = {
 
 export function ScannerPage({ setPage, scannerName, setScannerName, availableScanners, setAvailableScanners, showScannerList, setShowScannerList }: ScannerPageProps) {
     const [scannerError, setScannerError] = useState('')
+    const [calibrating, setCalibrating] = useState(false)
+    const [calibrationMessage, setCalibrationMessage] = useState('')
+    const [resetting, setResetting] = useState(false)
 
     const isDemoScanner = (scanner: string) => scanner.toLowerCase().includes('demo scanner')
+
+    // Temporarily disabled — calibration capture is not working correctly yet.
+    const CALIBRATE_ENABLED = false
+
+    const calibrateLighting = async () => {
+        setCalibrating(true)
+        setCalibrationMessage('')
+        try {
+            const resp = await fetch(apiUrl('/api/calibration/reference'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ scanner: scannerName }),
+            })
+            const data = await resp.json()
+            if (!resp.ok || !data.success) {
+                throw new Error(data.error || 'Calibration failed')
+            }
+            setCalibrationMessage('Lighting calibrated. Re-scans will now correct for the current room light.')
+        } catch (error) {
+            console.error(error)
+            setCalibrationMessage('Could not calibrate — make sure the scanner is connected and try again.')
+        } finally {
+            setCalibrating(false)
+        }
+    }
+
+    const resetCalibration = async () => {
+        setResetting(true)
+        setCalibrationMessage('')
+        try {
+            const resp = await fetch(
+                apiUrl(`/api/calibration/reference?scanner=${encodeURIComponent(scannerName)}`),
+                { method: 'DELETE' }
+            )
+            const data = await resp.json()
+            if (!resp.ok || !data.success) {
+                throw new Error(data.error || 'Reset failed')
+            }
+            setCalibrationMessage('Calibration cleared. Scans are back to the original, uncalibrated settings.')
+        } catch (error) {
+            console.error(error)
+            setCalibrationMessage('Could not reset calibration — make sure the scanner is connected and try again.')
+        } finally {
+            setResetting(false)
+        }
+    }
+
     const fetchScanners = async () => {
         const resp = await fetch(apiUrl('/api/scanners'))
         if (!resp.ok) {
@@ -111,6 +161,43 @@ export function ScannerPage({ setPage, scannerName, setScannerName, availableSca
                         <p style={{ color: '#2f3d7a', marginBottom: '2rem', fontSize: '1rem' }}>
                             {isDemoScanner(scannerName) ? `${scannerName} selected` : `${scannerName} connected`}
                         </p>
+                    )}
+
+                    {scannerName && !isDemoScanner(scannerName) && (
+                        <div style={{ marginBottom: '2rem', padding: '1rem', background: '#161a21', borderRadius: '8px' }}>
+                            <p style={{ color: '#ccc', fontSize: '0.85rem', marginBottom: '0.75rem' }}>
+                                If the room lighting shines directly on the open scanner bed and barcodes are hard
+                                to read, remove the plate, leave the bed empty under that same lighting, then
+                                calibrate once so scans correct for it automatically.
+                            </p>
+                            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                                <button
+                                    onClick={calibrateLighting}
+                                    disabled={!CALIBRATE_ENABLED || calibrating}
+                                    title={!CALIBRATE_ENABLED ? 'Calibration is temporarily disabled while it is being fixed.' : undefined}
+                                    style={{ background: !CALIBRATE_ENABLED || calibrating ? '#333' : '#00e5b0', color: !CALIBRATE_ENABLED || calibrating ? '#888' : '#000', border: 'none', padding: '0.75rem 1.25rem', borderRadius: '8px', fontSize: '0.9rem', fontWeight: 'bold', cursor: !CALIBRATE_ENABLED || calibrating ? 'not-allowed' : 'pointer' }}
+                                >
+                                    {calibrating ? 'Calibrating...' : 'Calibrate Lighting (bed must be empty)'}
+                                </button>
+                                <button
+                                    onClick={resetCalibration}
+                                    disabled={resetting}
+                                    style={{ background: 'transparent', color: resetting ? '#666' : '#ccc', border: '1px solid #444', padding: '0.75rem 1.25rem', borderRadius: '8px', fontSize: '0.9rem', fontWeight: 'bold', cursor: resetting ? 'not-allowed' : 'pointer' }}
+                                >
+                                    {resetting ? 'Resetting...' : 'Reset Calibration'}
+                                </button>
+                            </div>
+                            {!CALIBRATE_ENABLED && (
+                                <p style={{ color: '#888', fontSize: '0.75rem', marginTop: '0.75rem' }}>
+                                    Calibration is temporarily disabled while it's being fixed.
+                                </p>
+                            )}
+                            {calibrationMessage && (
+                                <p style={{ color: '#2f3d7a', fontSize: '0.85rem', marginTop: '0.75rem' }}>
+                                    {calibrationMessage}
+                                </p>
+                            )}
+                        </div>
                     )}
 
                     <button

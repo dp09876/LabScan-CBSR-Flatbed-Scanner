@@ -33,6 +33,7 @@ release/
 /*.png
 decode_probe_crops/
 .tmp-python/
+backend/calibration/
 
 # Stray/leftover lockfile at repo root (frontend/package-lock.json is the real one)
 /package-lock.json

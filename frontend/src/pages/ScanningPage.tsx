@@ -1,6 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import { apiUrl } from '../lib/api'
 import type { ScanningResult } from '../types'
+
+type WellRect = {
+    plateId: string
+    row: number
+    col: number
+    position: string
+    x1: number
+    y1: number
+    x2: number
+    y2: number
+}
 
 type ScanningPageProps = {
     plateRows: number
@@ -20,7 +32,18 @@ export function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, p
     const [scanMessage, setScanMessage] = useState('')
     const [selectedWell, setSelectedWell] = useState<ScanningResult | null>(null)
     const [selectedPlateId, setSelectedPlateId] = useState('Plate_1')
+    const [scanImageUrl, setScanImageUrl] = useState<string | null>(null)
+    const [imageZoom, setImageZoom] = useState(1)
+    const [isPanning, setIsPanning] = useState(false)
+    const [wellRects, setWellRects] = useState<WellRect[]>([])
+    const [imageDims, setImageDims] = useState({ width: 0, height: 0 })
+    const [calibrating, setCalibrating] = useState(false)
+    const [calibrationMessage, setCalibrationMessage] = useState('')
+    const [resetting, setResetting] = useState(false)
     const plateBarcodeInputRef = useRef<HTMLInputElement | null>(null)
+    const lastImageUpdateRef = useRef(0)
+    const imageScrollRef = useRef<HTMLDivElement | null>(null)
+    const panStateRef = useRef({ dragging: false, x: 0, y: 0 })
     const rowLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'].slice(0, plateRows)
     const totalWells = plateRows * plateCols
     const plateIds = Array.from(new Set(results.map(r => r.plateId || 'Plate_1')))
@@ -43,6 +66,10 @@ export function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, p
         setResults([])
         setSelectedWell(null)
         setSelectedPlateId('Plate_1')
+        setScanImageUrl(null)
+        setImageZoom(1)
+        setWellRects([])
+        setImageDims({ width: 0, height: 0 })
 
         const initial = rowLabels.flatMap((row, rowIdx) =>
             Array.from({ length: plateCols }, (_, colIdx) => ({
@@ -76,6 +103,15 @@ export function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, p
             setProgress(data.progress || 0)
             setScanMessage(data.message || '')
 
+            if (data.imageReady && data.imageUpdatedAt && data.imageUpdatedAt !== lastImageUpdateRef.current) {
+                lastImageUpdateRef.current = data.imageUpdatedAt
+                setScanImageUrl(apiUrl(`/api/scan/image?t=${data.imageUpdatedAt}`))
+                if (data.wellRects) setWellRects(data.wellRects)
+                if (data.imageWidth && data.imageHeight) {
+                    setImageDims({ width: data.imageWidth, height: data.imageHeight })
+                }
+            }
+
             if (data.results && data.results.length > 0) {
                 setResults(data.results)
             }
@@ -89,10 +125,91 @@ export function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, p
 
     const successCount = results.filter(r => r.status === 'success').length
     const errorCount = results.filter(r => r.status === 'error').length
+    const showImagePanel = phase !== 'ready' && !!scanImageUrl
+    const gridColumns = [
+        '1fr',
+        showImagePanel ? '520px' : null,
+        selectedWell ? '220px' : null,
+    ].filter(Boolean).join(' ')
+
+    const handleImagePointerDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+        panStateRef.current = { dragging: true, x: e.clientX, y: e.clientY }
+        setIsPanning(true)
+    }
+
+    const handleImagePointerMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+        const pan = panStateRef.current
+        if (!pan.dragging || !imageScrollRef.current) return
+        const dx = e.clientX - pan.x
+        const dy = e.clientY - pan.y
+        imageScrollRef.current.scrollLeft -= dx
+        imageScrollRef.current.scrollTop -= dy
+        pan.x = e.clientX
+        pan.y = e.clientY
+    }
+
+    const stopImagePanning = () => {
+        panStateRef.current.dragging = false
+        setIsPanning(false)
+    }
+
+    // Temporarily disabled — calibration capture is not working correctly yet.
+    const CALIBRATE_ENABLED = false
+
+    const calibrateLighting = async () => {
+        setCalibrating(true)
+        setCalibrationMessage('')
+        try {
+            const resp = await fetch(apiUrl('/api/calibration/reference'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ scanner: scannerName }),
+            })
+            const data = await resp.json()
+            if (!resp.ok || !data.success) {
+                throw new Error(data.error || 'Calibration failed')
+            }
+            setCalibrationMessage('Calibrated. Future scans will correct for the current room lighting.')
+        } catch (error) {
+            console.error(error)
+            setCalibrationMessage('Could not calibrate — check the scanner connection and try again.')
+        } finally {
+            setCalibrating(false)
+        }
+    }
+
+    const resetCalibration = async () => {
+        setResetting(true)
+        setCalibrationMessage('')
+        try {
+            const resp = await fetch(
+                apiUrl(`/api/calibration/reference?scanner=${encodeURIComponent(scannerName)}`),
+                { method: 'DELETE' }
+            )
+            const data = await resp.json()
+            if (!resp.ok || !data.success) {
+                throw new Error(data.error || 'Reset failed')
+            }
+            setCalibrationMessage('Calibration cleared. Scans are back to the original, uncalibrated settings.')
+        } catch (error) {
+            console.error(error)
+            setCalibrationMessage('Could not reset calibration — check the scanner connection and try again.')
+        } finally {
+            setResetting(false)
+        }
+    }
+
+    const wellRectColor = (rect: WellRect) => {
+        const well = results.find(r => r.row === rect.row && r.col === rect.col && (r.plateId || 'Plate_1') === rect.plateId)
+        if (!well || well.status === 'pending') return '#aaaaaa'
+        if (well.status === 'success') return '#00e5b0'
+        if (well.status === 'error') return '#ff4d6a'
+        return '#aaaaaa'
+    }
 
     return (
         <div style={{ background: '#ADD8E6', minHeight: '100vh', minWidth: '100vw', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div style={{ color: 'white', width: '100%', maxWidth: '700px', padding: '2rem' }}>
+            <div style={{ color: 'white', width: '100%', maxWidth: scanImageUrl && phase !== 'ready' ? '1220px' : '700px', padding: '2rem' }}>
 
                 <h2 style={{ fontSize: '2rem', marginBottom: '0.5rem', color: 'black' }}>
                     {phase === 'ready' && 'Ready to Scan'}
@@ -134,7 +251,7 @@ export function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, p
                     </div>
                 )}
 
-                <div style={{ display: 'grid', gridTemplateColumns: selectedWell ? '1fr 220px' : '1fr', gap: '1.5rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: gridColumns, gap: '1.5rem', alignItems: 'start' }}>
 
                     {/* Well grid */}
                     <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '1.25rem', overflowX: 'auto' }}>
@@ -224,6 +341,126 @@ export function ScanningPage({ plateRows, plateCols, plateFormat, scannerName, p
                             </>
                         )}
                     </div>
+
+                    {/* Scanned plate image */}
+                    {showImagePanel && (
+                        <div style={{ background: '#161a21', border: '1px solid #333', borderRadius: '8px', padding: '0.75rem' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
+                                <span style={{ fontSize: '0.7rem', color: '#aaa', fontWeight: 'bold' }}>SCANNED PLATE</span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                    <button onClick={() => setImageZoom(z => Math.max(1, Math.round((z - 0.5) * 10) / 10))}
+                                        disabled={imageZoom <= 1}
+                                        style={{ width: '22px', height: '22px', background: '#0d1117', border: '1px solid #333', borderRadius: '4px', color: imageZoom <= 1 ? '#555' : 'white', cursor: imageZoom <= 1 ? 'not-allowed' : 'pointer', fontSize: '0.9rem', lineHeight: 1 }}>
+                                        −
+                                    </button>
+                                    <span onClick={() => setImageZoom(1)} title="Reset zoom" style={{ fontSize: '0.7rem', color: '#aaa', width: '34px', textAlign: 'center', cursor: 'pointer' }}>
+                                        {Math.round(imageZoom * 100)}%
+                                    </span>
+                                    <button onClick={() => setImageZoom(z => Math.min(4, Math.round((z + 0.5) * 10) / 10))}
+                                        disabled={imageZoom >= 4}
+                                        style={{ width: '22px', height: '22px', background: '#0d1117', border: '1px solid #333', borderRadius: '4px', color: imageZoom >= 4 ? '#555' : 'white', cursor: imageZoom >= 4 ? 'not-allowed' : 'pointer', fontSize: '0.9rem', lineHeight: 1 }}>
+                                        +
+                                    </button>
+                                </div>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.6rem', gap: '0.6rem', flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: '0.65rem', color: '#666' }}>
+                                    Barcodes look hard to read because of glare? Empty the bed under this same
+                                    lighting, then calibrate.
+                                </span>
+                                <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
+                                    <button
+                                        onClick={calibrateLighting}
+                                        disabled={!CALIBRATE_ENABLED || calibrating}
+                                        title={!CALIBRATE_ENABLED ? 'Calibration is temporarily disabled while it is being fixed.' : undefined}
+                                        style={{ background: !CALIBRATE_ENABLED || calibrating ? '#333' : 'transparent', color: !CALIBRATE_ENABLED || calibrating ? '#888' : '#00e5b0', border: '1px solid #00e5b0', padding: '0.35rem 0.7rem', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 'bold', cursor: !CALIBRATE_ENABLED || calibrating ? 'not-allowed' : 'pointer' }}
+                                    >
+                                        {calibrating ? 'Calibrating...' : 'Calibrate Lighting'}
+                                    </button>
+                                    <button
+                                        onClick={resetCalibration}
+                                        disabled={resetting}
+                                        style={{ background: 'transparent', color: resetting ? '#555' : '#aaa', border: '1px solid #444', padding: '0.35rem 0.7rem', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 'bold', cursor: resetting ? 'not-allowed' : 'pointer' }}
+                                    >
+                                        {resetting ? 'Resetting...' : 'Reset'}
+                                    </button>
+                                </div>
+                            </div>
+                            {!CALIBRATE_ENABLED && (
+                                <p style={{ fontSize: '0.65rem', color: '#666', marginBottom: '0.4rem' }}>
+                                    Calibration is temporarily disabled while it's being fixed.
+                                </p>
+                            )}
+                            {calibrationMessage && (
+                                <p style={{ fontSize: '0.7rem', color: '#2f3d7a', marginBottom: '0.6rem' }}>
+                                    {calibrationMessage}
+                                </p>
+                            )}
+                            <div
+                                ref={imageScrollRef}
+                                onMouseDown={handleImagePointerDown}
+                                onMouseMove={handleImagePointerMove}
+                                onMouseUp={stopImagePanning}
+                                onMouseLeave={stopImagePanning}
+                                onWheel={e => {
+                                    e.preventDefault()
+                                    setImageZoom(z => Math.min(4, Math.max(1, Math.round((z + (e.deltaY < 0 ? 0.25 : -0.25)) * 100) / 100)))
+                                }}
+                                style={{
+                                    height: '560px',
+                                    overflow: 'auto',
+                                    background: '#0d1117',
+                                    borderRadius: '4px',
+                                    cursor: isPanning ? 'grabbing' : 'grab',
+                                    userSelect: isPanning ? 'none' : 'auto',
+                                }}
+                            >
+                                <div
+                                    style={{
+                                        position: 'relative',
+                                        display: 'block',
+                                        width: `${imageZoom * 100}%`,
+                                        margin: imageZoom === 1 ? '0 auto' : '0',
+                                    }}
+                                >
+                                    <img
+                                        src={scanImageUrl!}
+                                        alt="Scanned plate"
+                                        draggable={false}
+                                        onDragStart={e => e.preventDefault()}
+                                        style={{
+                                            display: 'block',
+                                            width: '100%',
+                                            height: 'auto',
+                                            borderRadius: '4px',
+                                            pointerEvents: 'none',
+                                        }}
+                                    />
+                                    {imageDims.width > 0 && imageDims.height > 0 && wellRects.map(rect => {
+                                        const color = wellRectColor(rect)
+                                        return (
+                                            <div
+                                                key={`${rect.plateId}-${rect.row}-${rect.col}`}
+                                                title={rect.position}
+                                                style={{
+                                                    position: 'absolute',
+                                                    left: `${(rect.x1 / imageDims.width) * 100}%`,
+                                                    top: `${(rect.y1 / imageDims.height) * 100}%`,
+                                                    width: `${((rect.x2 - rect.x1) / imageDims.width) * 100}%`,
+                                                    height: `${((rect.y2 - rect.y1) / imageDims.height) * 100}%`,
+                                                    border: `2px solid ${color}`,
+                                                    background: `${color}22`,
+                                                    borderRadius: '2px',
+                                                    boxSizing: 'border-box',
+                                                    pointerEvents: 'none',
+                                                }}
+                                            />
+                                        )
+                                    })}
+                                </div>
+                            </div>
+                        </div>
+                    )}
 
                     {/* Well detail panel */}
                     {selectedWell && (

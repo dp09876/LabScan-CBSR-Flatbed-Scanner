@@ -352,6 +352,16 @@ GLARE_DETECTION_THRESHOLD = int(
     os.environ.get('LABSCAN_GLARE_THRESHOLD', '250'))
 GLARE_MIN_BLOB_AREA = int(
     os.environ.get('LABSCAN_GLARE_MIN_BLOB_AREA', '40'))
+# A specular glare spot (light shining through/reflecting off the gaps
+# between wells) is a smooth, near-uniformly bright patch. A real DataMatrix
+# candidate is always a strong mix of dark modules and light background
+# inside its own bounding box, so it has much higher pixel std deviation.
+# These two thresholds separate the two cases before a candidate is ever
+# handed to the decoder.
+GLARE_BLOB_SATURATION_RATIO = float(
+    os.environ.get('LABSCAN_GLARE_BLOB_SATURATION_RATIO', '0.55'))
+GLARE_BLOB_MIN_STD = float(
+    os.environ.get('LABSCAN_GLARE_BLOB_MIN_STD', '30'))
 
 
 def get_configured_env_var(name):
@@ -1470,6 +1480,35 @@ def normalize_plate_for_decoding(plate_np):
     return normalized
 
 
+def region_looks_like_glare(source_gray, x, y, w, h):
+    """
+    Reject candidate boxes that are actually specular glare rather than a
+    barcode. Overhead ambient light shining through/reflecting off the gaps
+    between wells produces bright, roughly square patches that the
+    brightness-threshold candidate detectors below can mistake for a
+    DataMatrix — but unlike a real barcode (a strong mix of near-black
+    modules and near-white background, so a high pixel std deviation), a
+    glare patch is mostly uniformly near-saturated with little internal
+    contrast. source_gray must be the *unthresholded* grayscale crop the
+    candidate box was found in, not the binary mask.
+    """
+    import numpy as np
+
+    if source_gray is None or source_gray.size == 0 or w <= 0 or h <= 0:
+        return False
+
+    region = source_gray[y:y + h, x:x + w]
+    if region.size == 0:
+        return False
+
+    saturation_ratio = float(np.mean(region >= GLARE_DETECTION_THRESHOLD))
+    std_dev = float(np.std(region))
+    return (
+        saturation_ratio >= GLARE_BLOB_SATURATION_RATIO
+        and std_dev < GLARE_BLOB_MIN_STD
+    )
+
+
 def detect_barcode_candidates(plate_np, rows, cols):
     import cv2
     import numpy as np
@@ -1500,6 +1539,8 @@ def detect_barcode_candidates(plate_np, rows, cols):
             fill = area / max(1, w * h)
             squareness = min(w, h) / max(w, h)
             if squareness < 0.45 or fill < 0.18:
+                continue
+            if region_looks_like_glare(plate_np, x, y, w, h):
                 continue
             score = area * fill * squareness
             candidates.append((x, y, w, h, score))
@@ -1580,6 +1621,8 @@ def get_barcode_rect(plate_np, row_idx, col_idx, rows, cols, barcode_layout=None
             fill = area / max(1, w * h)
             squareness = min(w, h) / max(w, h)
             if squareness < 0.45:
+                continue
+            if region_looks_like_glare(cell, x, y, w, h):
                 continue
             candidates.append((area * fill * squareness, x, y, w, h))
 
@@ -2231,6 +2274,9 @@ def detect_barcode_candidates_global(full_img, rows, cols):
 
             fill = area / max(1, w * h)
             if fill < 0.10:
+                continue
+
+            if region_looks_like_glare(full_img, x, y, w, h):
                 continue
 
             cx = x + w / 2
