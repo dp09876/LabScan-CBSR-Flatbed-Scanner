@@ -8,7 +8,9 @@ import csv
 import json
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import multiprocessing
+from concurrent.futures import (
+    Future, ThreadPoolExecutor, ProcessPoolExecutor, as_completed)
 from io import StringIO
 from datetime import datetime
 from pathlib import Path
@@ -25,12 +27,14 @@ def get_frontend_dist_dir():
     if getattr(sys, 'frozen', False):
         executable_dir = Path(sys.executable).resolve().parent
         candidates = [
-            Path(getattr(sys, '_MEIPASS', executable_dir)) / 'frontend' / 'dist',
+            Path(getattr(sys, '_MEIPASS', executable_dir)) /
+            'frontend' / 'dist',
             executable_dir / '_internal' / 'frontend' / 'dist',
             executable_dir / 'frontend' / 'dist',
         ]
     else:
-        candidates = [Path(__file__).resolve().parents[1] / 'frontend' / 'dist']
+        candidates = [Path(__file__).resolve().parents[1] /
+                      'frontend' / 'dist']
 
     for candidate in candidates:
         if (candidate / 'index.html').exists():
@@ -136,7 +140,8 @@ def get_scanners():
                 missing.append(
                     'scanimage (from sane-backends) — ' + scanner_sane.install_hint())
             if missing:
-                warning = 'No scanner driver found: missing ' + '; '.join(missing)
+                warning = 'No scanner driver found: missing ' + \
+                    '; '.join(missing)
 
     elif is_linux():
         # SANE (via sane-backends' `scanimage` CLI) is the only driver on
@@ -319,11 +324,67 @@ scan_state = {
     'glareRegionCount': 0,
 }
 
+# Region-search tuning ported from dmscanlib (the prior tool this lab used,
+# which read 96-well DataMatrix plates reliably for years). libdmtx defaults
+# to a generic blind search; these tell it the barcode is expected to occupy
+# roughly 20-30% of the crop's smallest dimension, which narrows the search
+# instead of leaving libdmtx to guess. Source: dmscanlib's
+# src/decoder/Decoder.cpp:192-198 and src/test/TestCommon.cpp:166-172.
+DMSCANLIB_MIN_EDGE_FACTOR = 0.2
+DMSCANLIB_MAX_EDGE_FACTOR = 0.3
+DMSCANLIB_SCAN_GAP_FACTOR = 0.1
+DMSCANLIB_SQUARE_DEVIATION = 15
+DMSCANLIB_EDGE_THRESHOLD = 5
+DMSCANLIB_CORRECTIONS = 10
+
 DECODE_DMTX_TIMEOUT_MS = int(os.environ.get('LABSCAN_DMTX_TIMEOUT_MS', '80'))
+# libdmtx's region search genuinely takes longer on a larger image -- a
+# flat per-attempt timeout tuned for a normal ~80x80 crop can cut off a
+# larger (e.g. upscaled) variant's search before it would ever succeed.
+# Confirmed against a real well where the only variant that decoded was
+# 176x176 and needed ~450ms to complete, well past the flat 80ms cutoff.
+# Scale the per-attempt timeout by the candidate's pixel area relative to
+# that baseline so small crops (the vast majority) keep their fast
+# attempts, and only larger variants get proportionally more time.
+DECODE_DMTX_TIMEOUT_BASELINE_SIDE = int(
+    os.environ.get('LABSCAN_DMTX_TIMEOUT_BASELINE_SIDE', '80'))
+DECODE_DMTX_TIMEOUT_MAX_MULTIPLIER = float(
+    os.environ.get('LABSCAN_DMTX_TIMEOUT_MAX_MULTIPLIER', '6'))
 DECODE_WELL_BUDGET_SECONDS = float(
     os.environ.get('LABSCAN_WELL_DECODE_BUDGET_SECONDS', '2.5'))
+# zxing-cpp only runs once libdmtx has exhausted every variant for a well, so
+# it never slows down wells that already decode successfully via libdmtx —
+# it's a second-engine sweep over the wells that were already going to fail.
+DECODE_ZXING_BUDGET_SECONDS = float(
+    os.environ.get('LABSCAN_ZXING_DECODE_BUDGET_SECONDS', '1.5'))
 DECODE_CROP_GROUP_BUDGET_SECONDS = float(
     os.environ.get('LABSCAN_CROP_GROUP_BUDGET_SECONDS', '8.0'))
+DECODE_FAST_GRID_BUDGET_SECONDS = float(
+    os.environ.get('LABSCAN_FAST_GRID_BUDGET_SECONDS', '0.6'))
+
+# Wall-clock time is an unreliable unit of "how much searching actually
+# happened" once multiple wells decode concurrently -- under real thread
+# contention, the same number of elapsed seconds can buy a wildly
+# different amount of actual CPU work depending on what the other workers
+# are doing at that moment. Confirmed repeatedly this session: wells that
+# decode in ~1-3s when run alone (no contention) were logged as failing
+# after the full wall-clock budget elapsed in the live app, having
+# completed only a handful of real attempts. Attempt-COUNT budgets don't
+# have this problem -- N attempts is N attempts regardless of how much
+# wall-clock time they took to run. These replace wall-clock time as the
+# PRIMARY stopping condition; the *_BUDGET_SECONDS constants above are
+# kept as safety-ceiling backstops (generous, rarely hit) rather than the
+# main gate, purely to bound truly pathological worst cases.
+DECODE_SLOW_PATH_MAX_ATTEMPTS = int(
+    os.environ.get('LABSCAN_SLOW_PATH_MAX_ATTEMPTS', '40'))
+DECODE_QUICK_PROBE_MAX_ATTEMPTS = int(
+    os.environ.get('LABSCAN_QUICK_PROBE_MAX_ATTEMPTS', '12'))
+DECODE_FAST_GRID_MAX_ATTEMPTS = int(
+    os.environ.get('LABSCAN_FAST_GRID_MAX_ATTEMPTS', '20'))
+DECODE_WELL_SAFETY_CEILING_SECONDS = float(
+    os.environ.get('LABSCAN_WELL_SAFETY_CEILING_SECONDS', '6.0'))
+DECODE_CROP_GROUP_SAFETY_CEILING_SECONDS = float(
+    os.environ.get('LABSCAN_CROP_GROUP_SAFETY_CEILING_SECONDS', '45.0'))
 DECODE_MAX_INPUT_SIDE = int(os.environ.get('LABSCAN_MAX_DECODE_SIDE', '420'))
 DECODE_MIN_CROP_SIDE = int(os.environ.get('LABSCAN_MIN_CROP_SIDE', '18'))
 DECODE_MAX_VARIANTS_PER_WELL = int(
@@ -987,6 +1048,27 @@ def preprocess_well(well_gray_np):
     return result
 
 
+def dmscanlib_region_search_options(candidate):
+    """
+    Compute libdmtx region-search bounds scaled to this specific crop's
+    size, matching dmscanlib's approach of sizing the search relative to
+    the well rectangle rather than leaving libdmtx's generic defaults to
+    guess how big the barcode is within the crop.
+    """
+    mindim = min(candidate.shape[:2])
+    min_edge = max(1, int(DMSCANLIB_MIN_EDGE_FACTOR * mindim))
+    max_edge = max(min_edge + 1, int(DMSCANLIB_MAX_EDGE_FACTOR * mindim))
+    gap_size = max(1, int(DMSCANLIB_SCAN_GAP_FACTOR * mindim))
+    return {
+        'min_edge': min_edge,
+        'max_edge': max_edge,
+        'gap_size': gap_size,
+        'deviation': DMSCANLIB_SQUARE_DEVIATION,
+        'threshold': DMSCANLIB_EDGE_THRESHOLD,
+        'corrections': DMSCANLIB_CORRECTIONS,
+    }
+
+
 def is_plausible_barcode_text(text):
     if not text:
         return False
@@ -1000,8 +1082,154 @@ def is_plausible_barcode_text(text):
     return re.fullmatch(BARCODE_TEXT_PATTERN, text) is not None
 
 
+def decode_raw_crop_once(crop):
+    """
+    A single, unprocessed attempt on a crop's raw pixels using both
+    decoder engines -- no preprocessing variants, no shrink sweep. Used as
+    a cheap pre-pass before any derived-variant generation; see the caller
+    in decode_crop_variants for why this exists.
+
+    zxing-cpp is tried here too, not just as decode_crop_variants' final
+    last-resort rescue: some real codes -- confirmed against a real scan,
+    DataMatrix symbols rotated ~45 degrees -- are ones libdmtx cannot
+    decode at ANY timeout, while zxing-cpp reads them instantly. Only
+    giving zxing a shot after libdmtx exhausts its entire budget meant
+    those wells could only ever succeed by burning the full per-well time
+    budget -- a razor-thin margin that held up in isolated testing but
+    still failed in the real scan (confirmed: identical replay succeeded
+    consistently in isolation, yet the live run reported these wells as
+    outright failures). Trying zxing here, cheaply, on the raw pixels
+    resolves such wells in milliseconds instead of at the very edge of
+    the time budget.
+    """
+    from pylibdmtx.pylibdmtx import decode as dmtx_decode
+    from PIL import Image as PILImage
+
+    normalized = normalize_decode_input(crop)
+    if normalized is None:
+        return None
+
+    try:
+        results = dmtx_decode(
+            PILImage.fromarray(normalized),
+            timeout=DECODE_DMTX_TIMEOUT_MS,
+            max_count=1,
+            shrink=1,
+        )
+    except Exception:
+        results = None
+
+    if results:
+        decoded_text = results[0].data.decode(
+            'utf-8', errors='replace').strip()
+        if is_plausible_barcode_text(decoded_text):
+            return decoded_text
+
+    try:
+        import zxingcpp
+        zxing_results = zxingcpp.read_barcodes(
+            normalized, formats=zxingcpp.BarcodeFormat.DataMatrix)
+    except ImportError:
+        zxing_results = []
+    except Exception:
+        zxing_results = []
+
+    for result in zxing_results:
+        if not result.text:
+            continue
+        decoded_text = result.text.strip()
+        if is_plausible_barcode_text(decoded_text):
+            return decoded_text
+
+    return None
+
+
+def zxing_scale_variants(image):
+    """
+    Yield an image plus bordered, downscaled versions of it for zxing-cpp
+    specifically. Ported from baseScan (FrankBaseScan/read_barcodes.py):
+    "ZXing fails when the code occupies most of the frame, so we downscale
+    rather than upscale, and add a small border to give the finder pattern
+    room." Our own preprocessing leans toward upscaling (tuned for
+    libdmtx's region search — see scaled_dmtx_timeout_ms), so this gives
+    zxing a class of variant it otherwise never sees.
+    """
+    import cv2
+
+    yield image
+
+    bordered = cv2.copyMakeBorder(
+        image, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=0)
+    for scale in (0.5, 0.75):
+        h, w = bordered.shape[:2]
+        small_w = max(1, int(w * scale))
+        small_h = max(1, int(h * scale))
+        yield cv2.resize(
+            bordered, (small_w, small_h), interpolation=cv2.INTER_AREA)
+
+
+def decode_with_zxing(attempts, budget_seconds, label=None, diagnostics=None):
+    """
+    Second-engine sweep over the same preprocessed variants libdmtx already
+    tried. zxing-cpp (ZXing-C++) has a different decode implementation than
+    libdmtx and recovers some DataMatrix reads libdmtx can't, without
+    touching libdmtx's own timeouts/budgets. Only called after libdmtx has
+    already failed a well, so it never slows down wells that decode fine.
+    """
+    try:
+        import zxingcpp
+    except ImportError:
+        return None
+
+    started_at = time.monotonic()
+    attempted_count = 0
+    for image in attempts:
+        for variant in zxing_scale_variants(image):
+            if time.monotonic() - started_at > budget_seconds:
+                return None
+            attempted_count += 1
+            try:
+                results = zxingcpp.read_barcodes(
+                    variant, formats=zxingcpp.BarcodeFormat.DataMatrix)
+            except Exception:
+                continue
+            for result in results:
+                if not result.text:
+                    continue
+                decoded_text = result.text.strip()
+                if not is_plausible_barcode_text(decoded_text):
+                    if diagnostics is not None:
+                        diagnostics['rejectedTexts'].append(decoded_text)
+                    continue
+                if DECODE_TIMING_ENABLED:
+                    print(
+                        f'[TIMING] zxing decoded {label or "crop"} '
+                        f'in {time.monotonic() - started_at:.2f}s '
+                        f'after {attempted_count} attempts'
+                    )
+                return decoded_text
+    return None
+
+
+def scaled_dmtx_timeout_ms(candidate, remaining_seconds):
+    """
+    Per-attempt libdmtx timeout scaled to this candidate's pixel area (see
+    DECODE_DMTX_TIMEOUT_BASELINE_SIDE above for why). Never exceeds
+    whatever time budget actually remains for this well.
+    """
+    baseline_area = (
+        DECODE_DMTX_TIMEOUT_BASELINE_SIDE * DECODE_DMTX_TIMEOUT_BASELINE_SIDE
+    )
+    area = candidate.shape[0] * candidate.shape[1]
+    scale = max(1.0, area / baseline_area)
+    scale = min(scale, DECODE_DMTX_TIMEOUT_MAX_MULTIPLIER)
+    timeout_ms = DECODE_DMTX_TIMEOUT_MS * scale
+    remaining_ms = max(0.0, remaining_seconds) * 1000
+    return int(min(timeout_ms, remaining_ms))
+
+
 def decode_well(well_gray_np, label=None, budget_seconds=None,
-                diagnostics=None):
+                max_attempts=None, diagnostics=None):
     """
     Decode a single well image (grayscale numpy array).
     Mirrors dmscanlib's two-attempt strategy:
@@ -1009,6 +1237,11 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
       2nd attempt — scaled down (shrink+1), helps when the barcode is large
                     relative to the crop window
     Returns the decoded string or None.
+
+    max_attempts is the PRIMARY stopping condition (see
+    DECODE_SLOW_PATH_MAX_ATTEMPTS above for why); budget_seconds is a
+    safety-ceiling backstop only, generous enough that it shouldn't
+    trigger under normal conditions.
     """
     from pylibdmtx.pylibdmtx import decode as dmtx_decode
     from PIL import Image as PILImage
@@ -1019,9 +1252,14 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
         diagnostics.setdefault('attempts', 0)
         diagnostics.setdefault('rejectedTexts', [])
     budget_seconds = (
-        DECODE_WELL_BUDGET_SECONDS
+        DECODE_WELL_SAFETY_CEILING_SECONDS
         if budget_seconds is None
         else budget_seconds
+    )
+    max_attempts = (
+        DECODE_SLOW_PATH_MAX_ATTEMPTS
+        if max_attempts is None
+        else max_attempts
     )
 
     well_gray_np = normalize_decode_input(well_gray_np)
@@ -1154,15 +1392,19 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
 
         for oriented in oriented_attempts:
             elapsed = time.monotonic() - started_at
-            if elapsed > budget_seconds:
+            if attempted_count >= max_attempts or elapsed > budget_seconds:
                 if DECODE_TIMING_ENABLED:
                     print(
-                        f'[TIMING] dmtx timeout budget hit for '
+                        f'[TIMING] dmtx attempt budget hit for '
                         f'{label or "crop"} after {attempted_count} attempts '
                         f'in {elapsed:.2f}s'
                     )
                 if diagnostics is not None:
-                    diagnostics['reason'] = 'time-budget-exhausted'
+                    diagnostics['reason'] = (
+                        'max-attempts-reached'
+                        if attempted_count >= max_attempts
+                        else 'safety-ceiling-exceeded'
+                    )
                     diagnostics['elapsedSeconds'] = round(elapsed, 3)
                     diagnostics['attempts'] = attempted_count
                 return None
@@ -1178,15 +1420,19 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
 
             for candidate in (oriented,):
                 elapsed = time.monotonic() - started_at
-                if elapsed > budget_seconds:
+                if attempted_count >= max_attempts or elapsed > budget_seconds:
                     if DECODE_TIMING_ENABLED:
                         print(
-                            f'[TIMING] dmtx timeout budget hit for '
+                            f'[TIMING] dmtx attempt budget hit for '
                             f'{label or "crop"} after {attempted_count} '
                             f'attempts in {elapsed:.2f}s'
                         )
                     if diagnostics is not None:
-                        diagnostics['reason'] = 'time-budget-exhausted'
+                        diagnostics['reason'] = (
+                            'max-attempts-reached'
+                            if attempted_count >= max_attempts
+                            else 'safety-ceiling-exceeded'
+                        )
                         diagnostics['elapsedSeconds'] = round(elapsed, 3)
                         diagnostics['attempts'] = attempted_count
                     return None
@@ -1194,23 +1440,41 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
                 # Test more meaningful image variants first. Extra shrink
                 # levels are deferred until the quick representations have
                 # had a chance at native resolution.
-                dmtx_options = (
+                base_options = (
                     ({'shrink': 1},)
                     if attempted_count < 18
                     else ({'shrink': 1}, {'shrink': 2}, {'shrink': 3})
                 )
+                # dmscanlib-tuned region search (see
+                # dmscanlib_region_search_options) is appended as a single
+                # extra attempt, never substituted for the default search:
+                # it assumes a specific crop-tightness convention that won't
+                # match every one of our variants, so it only gets a turn
+                # after the proven default search has already failed on
+                # this image — this can only add new successes, never take
+                # one away. Only one extra attempt (not one per shrink
+                # level) to keep its cost to the crop-group budget small.
+                region_search_options = dmscanlib_region_search_options(
+                    candidate)
+                dmtx_options = base_options + (
+                    {**base_options[0], **region_search_options},
+                )
 
                 for option in dmtx_options:
                     elapsed = time.monotonic() - started_at
-                    if elapsed > budget_seconds:
+                    if attempted_count >= max_attempts or elapsed > budget_seconds:
                         if DECODE_TIMING_ENABLED:
                             print(
-                                f'[TIMING] dmtx timeout budget hit for '
+                                f'[TIMING] dmtx attempt budget hit for '
                                 f'{label or "crop"} after {attempted_count} '
                                 f'attempts in {elapsed:.2f}s'
                             )
                         if diagnostics is not None:
-                            diagnostics['reason'] = 'time-budget-exhausted'
+                            diagnostics['reason'] = (
+                                'max-attempts-reached'
+                                if attempted_count >= max_attempts
+                                else 'safety-ceiling-exceeded'
+                            )
                             diagnostics['elapsedSeconds'] = round(elapsed, 3)
                             diagnostics['attempts'] = attempted_count
                         return None
@@ -1219,9 +1483,11 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
                     if diagnostics is not None:
                         diagnostics['attempts'] = attempted_count
                     attempt_started_at = time.monotonic()
+                    attempt_timeout_ms = scaled_dmtx_timeout_ms(
+                        candidate, budget_seconds - elapsed)
                     results = dmtx_decode(
                         PILImage.fromarray(candidate),
-                        timeout=DECODE_DMTX_TIMEOUT_MS,
+                        timeout=attempt_timeout_ms,
                         max_count=1,
                         **option,
                     )
@@ -1248,6 +1514,8 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
                                 )
                             continue
 
+                        if diagnostics is not None:
+                            diagnostics['decodedBy'] = 'dmtx'
                         if DECODE_TIMING_ENABLED:
                             print(
                                 f'[TIMING] dmtx decoded {label or "crop"} '
@@ -1270,7 +1538,8 @@ def decode_well(well_gray_np, label=None, budget_seconds=None,
             if diagnostics.get('rejectedTexts')
             else 'no-datamatrix-result'
         )
-        diagnostics['elapsedSeconds'] = round(elapsed, 3)
+        diagnostics['elapsedSeconds'] = round(
+            time.monotonic() - started_at, 3)
         diagnostics['attempts'] = attempted_count
     return None
 
@@ -2016,6 +2285,33 @@ def crop_barcode_variants_from_layout(image_np, row_idx, col_idx, rows, cols, la
     return crops
 
 
+def crop_fast_grid_rect(image_np, layout, row_idx, col_idx, rows, cols):
+    """
+    dmscanlib-style fast path: a single crop derived directly from the
+    detected grid layout, using the light context margin that already
+    empirically works best as an opening attempt (see the 1.28 factor
+    comment in crop_barcode_variants_from_layout). Plate/grid detection is
+    already highly accurate once barcode-first layout succeeds (median
+    snap distance ~10px on a multi-thousand-pixel scan), so most wells
+    should decode on this one crop -- tried before the full multi-crop,
+    multi-variant hedge, freeing crop-group budget for wells that actually
+    need the broader search.
+    """
+    if (row_idx, col_idx) not in layout:
+        return None
+
+    max_h, max_w = image_np.shape[:2]
+    base_rect = layout[(row_idx, col_idx)]
+    spacing = estimate_median_layout_spacing(layout, rows, cols)
+    max_side = spacing * 0.78
+
+    rect = expand_rect_around_center(base_rect, max_w, max_h, 1.28, max_side)
+
+    crops = []
+    append_guarded_crop(crops, image_np, rect)
+    return crops[0] if crops else None
+
+
 def normalize_crop_variants(crops):
     normalized = []
     seen = set()
@@ -2133,18 +2429,45 @@ def decode_crop_variants(crops, label=None, diagnostics=None):
         seen_raw.add(key)
         raw_crops.append(normalized)
 
+    # --- Raw-only pre-pass: a single, unprocessed libdmtx attempt on every
+    # source crop rectangle, before spending any budget on preprocessing or
+    # derived variants. Confirmed against a real failed well (H12) where
+    # one of the plain source crops decoded instantly and reliably on its
+    # own, but never got tried raw because only the first
+    # DECODE_QUICK_PROBE_CROPS were fast-probed and the rest went straight
+    # into the expensive derived-variant pipeline -- burying an easy answer
+    # under unnecessary preprocessing until the well nearly timed out.
+    # Cheap: one ~80ms-bounded attempt per crop, no preprocessing variants.
+    for idx, crop in enumerate(raw_crops):
+        elapsed = time.monotonic() - started_at
+        if elapsed > DECODE_CROP_GROUP_SAFETY_CEILING_SECONDS:
+            if diagnostics is not None:
+                diagnostics['reason'] = 'safety-ceiling-exceeded'
+            return None
+
+        barcode = decode_raw_crop_once(crop)
+        if barcode:
+            if diagnostics is not None:
+                diagnostics['decodedBy'] = 'raw-fast-pass'
+            if DECODE_TIMING_ENABLED:
+                print(
+                    f'[TIMING] decoded {label or "well"} on raw crop {idx} '
+                    f'in {time.monotonic() - started_at:.2f}s '
+                    f'(raw-only pre-pass)'
+                )
+            return barcode
+
     for idx, crop in enumerate(raw_crops[:DECODE_QUICK_PROBE_CROPS]):
         elapsed = time.monotonic() - started_at
-        remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
-        if remaining <= 0:
+        if elapsed > DECODE_CROP_GROUP_SAFETY_CEILING_SECONDS:
             if diagnostics is not None:
-                diagnostics['reason'] = 'crop-group-budget-exhausted'
+                diagnostics['reason'] = 'safety-ceiling-exceeded'
             return None
 
         barcode = decode_well(
             crop,
             label=f'{label or "well"} raw crop {idx}',
-            budget_seconds=min(DECODE_QUICK_PROBE_BUDGET_SECONDS, remaining),
+            max_attempts=DECODE_QUICK_PROBE_MAX_ATTEMPTS,
             diagnostics=diagnostics,
         )
         if barcode:
@@ -2180,25 +2503,30 @@ def decode_crop_variants(crops, label=None, diagnostics=None):
     # The first source crops were already tested by the raw fast path. Skip
     # them here so the remaining budget reaches ranked rectified/thresholded
     # representations instead of decoding identical pixels again.
+    # Every prepared crop variant gets tried with a FIXED attempt-count
+    # budget, not one that shrinks based on how much wall-clock time
+    # earlier crops happened to consume -- see DECODE_SLOW_PATH_MAX_ATTEMPTS
+    # above for why. The safety ceiling below is a backstop against truly
+    # pathological worst cases, not the primary way this loop ends; under
+    # normal conditions every one of the (up to 48) prepared crops gets its
+    # guaranteed full attempt count regardless of contention.
     prepared_start = min(DECODE_QUICK_PROBE_CROPS, len(crops))
+    group_budget_exhausted = False
     for idx, crop in enumerate(crops[prepared_start:], start=prepared_start):
         elapsed = time.monotonic() - started_at
-        remaining = DECODE_CROP_GROUP_BUDGET_SECONDS - elapsed
-        if remaining <= 0:
+        if elapsed > DECODE_CROP_GROUP_SAFETY_CEILING_SECONDS:
             if DECODE_TIMING_ENABLED:
                 print(
-                    f'[TIMING] crop group budget hit before dmtx '
+                    f'[TIMING] crop group safety ceiling hit before dmtx '
                     f'for {label or "well"} at crop {idx}'
                 )
-            if diagnostics is not None:
-                diagnostics['reason'] = 'crop-group-budget-exhausted'
-                diagnostics['elapsedSeconds'] = round(elapsed, 3)
-            return None
+            group_budget_exhausted = True
+            break
 
         barcode = decode_well(
             crop,
             label=f'{label or "well"} crop {idx}',
-            budget_seconds=min(1.0, remaining),
+            max_attempts=DECODE_SLOW_PATH_MAX_ATTEMPTS,
             diagnostics=diagnostics,
         )
         if barcode:
@@ -2216,9 +2544,31 @@ def decode_crop_variants(crops, label=None, diagnostics=None):
             f'in {elapsed:.2f}s'
         )
 
+    # libdmtx exhausted every crop variant for this well (whether by running
+    # out of variants or out of crop-group budget). Give zxing-cpp a single,
+    # separately-budgeted sweep over the same variants before giving up —
+    # this runs at most once per well, so it never taxes the per-crop
+    # budgets that pace how many variants dmtx gets to try.
+    zxing_text = decode_with_zxing(
+        crops, DECODE_ZXING_BUDGET_SECONDS, label=label,
+        diagnostics=diagnostics)
+    if zxing_text:
+        if diagnostics is not None:
+            diagnostics['decodedBy'] = 'zxing'
+        print(
+            f'[RESCUE] {label or "well"} decoded by zxing-cpp after dmtx '
+            f'exhausted all crop variants '
+            f'({time.monotonic() - started_at:.2f}s total)'
+        )
+        return zxing_text
+
     if diagnostics is not None:
-        diagnostics.setdefault('reason', 'no-datamatrix-result')
-        diagnostics['elapsedSeconds'] = round(elapsed, 3)
+        diagnostics.setdefault(
+            'reason',
+            'crop-group-budget-exhausted'
+            if group_budget_exhausted else 'no-datamatrix-result')
+        diagnostics['elapsedSeconds'] = round(
+            time.monotonic() - started_at, 3)
     return None
 
 
@@ -2734,16 +3084,35 @@ def detect_a1_corner_from_notch(image_np, layout, rows, cols):
         else marker_values[0] if marker_values else 0
     )
     marker_corner = max(marker_scores, key=marker_scores.get)
+    strong_marker_threshold = 35
 
     print(f'[DEBUG] A1 corner marker scores: {marker_scores}')
     print(f'[DEBUG] A1 corner marker details: {marker_details}')
 
-    if marker_scores[marker_corner] >= 35 and marker_margin >= 10:
+    if (marker_scores[marker_corner] >= strong_marker_threshold
+            and marker_margin >= 10):
         print(
             f'[DEBUG] A1 marker detected at: {marker_corner} '
             f'(margin={marker_margin:.2f})'
         )
         return marker_corner
+
+    # The margin check above can fail even when the *right* corner is
+    # obvious, if two corners are both clearly real (a physical plate
+    # notch can throw a partial reflection/shadow onto the corner next to
+    # it) but close to each other in score -- e.g. BL=111.7, BR=110.7 vs.
+    # TL=0.1, TR=3.6. Discarding that signal entirely and falling back to
+    # a same-weight vote across all four corners lets the two corners the
+    # marker test already ruled out win on background noise alone (see the
+    # H11/H12 misregistration this was traced to: a ~1-point BL/BR gap
+    # fell through to a fallback where all four scores were within 1% of
+    # each other, and TL won despite scoring near zero on the primary
+    # test). When multiple corners clear the strong-signal floor, restrict
+    # the fallback vote to just those corners instead of all four.
+    strong_candidates = [
+        corner for corner, score in marker_scores.items()
+        if score >= strong_marker_threshold
+    ]
 
     scores = {}
     score_details = {}
@@ -2788,10 +3157,22 @@ def detect_a1_corner_from_notch(image_np, layout, rows, cols):
         scores[corner_name] = float(np.mean(top_scores))
         score_details[corner_name] = [float(score) for score in top_scores]
 
-    a1_corner = max(scores, key=scores.get)
-
     print(f'[DEBUG] A1 notch corner scores: {scores}')
     print(f'[DEBUG] A1 notch top sample scores: {score_details}')
+
+    if len(strong_candidates) >= 2:
+        restricted_scores = {
+            corner: scores[corner] for corner in strong_candidates
+        }
+        a1_corner = max(restricted_scores, key=restricted_scores.get)
+        print(
+            f'[DEBUG] A1 markers ambiguous among {strong_candidates} '
+            f'(margin={marker_margin:.2f}); disambiguated via notch '
+            f'scores to: {a1_corner}'
+        )
+        return a1_corner
+
+    a1_corner = max(scores, key=scores.get)
     print(f'[DEBUG] A1 notch fallback detected at: {a1_corner}')
 
     return a1_corner
@@ -2834,6 +3215,161 @@ def remap_layout_to_a1(layout, rows, cols, a1_corner):
     )
 
     return remapped
+
+
+def repair_uniform_positions(positions):
+    """
+    Correct a single compressed step in an otherwise uniformly spaced,
+    sorted sequence of row/column positions. See the caller in
+    build_layout_from_barcode_cluster for why this exists: SBS microplates
+    have a fixed, physically uniform well pitch, so a step far smaller
+    than the rest can only be a grouping artifact from a missing
+    candidate, never a real gap.
+    """
+    import numpy as np
+
+    if len(positions) < 3:
+        return positions
+
+    original_deltas = [
+        positions[i + 1] - positions[i] for i in range(len(positions) - 1)
+    ]
+    median_delta = float(np.median(original_deltas))
+    if median_delta <= 0:
+        return positions
+
+    repaired = [positions[0]]
+    for i in range(1, len(positions)):
+        step = positions[i] - repaired[-1]
+        if step < median_delta * 0.6:
+            repaired.append(repaired[-1] + median_delta)
+        else:
+            repaired.append(positions[i])
+
+    return repaired
+
+
+def find_profile_peaks(profile, k, min_distance):
+    """
+    Greedy peak-picking with non-max suppression: take the largest
+    remaining value, zero out its neighborhood, repeat until k peaks are
+    found. Ported from FrankBaseScan/baseScan-master/read_barcodes.py
+    (find_peaks_nms) -- a robotic camera-rig scanner for the same 96-well
+    plate format, used here as an alternate grid-location signal (see
+    estimate_grid_positions_from_brightness).
+    """
+    import numpy as np
+
+    profile = profile.copy()
+    peaks = []
+    for _ in range(k):
+        i = int(np.argmax(profile))
+        if profile[i] <= 0:
+            break
+        peaks.append(i)
+        lo, hi = max(0, i - min_distance), min(len(profile), i + min_distance)
+        profile[lo:hi] = -1
+    return sorted(peaks)
+
+
+def estimate_grid_positions_from_brightness(
+        image_np, mean, main_axis, secondary_axis, u, v, rows, cols):
+    """
+    Locate the rows x cols well grid via row/column brightness
+    projections along the plate's own (possibly rotated) axes, instead of
+    matching individually detected barcode candidates to grid cells.
+    Ported from baseScan's find_grid_centers (see find_profile_peaks
+    docstring): wells are reliably brighter than the dark background
+    between them, so heavily blurring the image (washing out barcode
+    texture but keeping the coarser well-vs-gap structure) and summing
+    brightness per row/column produces one clean peak per row and column.
+
+    This has no dependency on any single barcode candidate being detected
+    correctly -- it can't have a "missing candidate" or "merged
+    candidate" failure mode, unlike the per-candidate matching this is
+    used as a cross-check against (every grid-layout bug fixed earlier
+    this session traced back to exactly that per-candidate matching).
+
+    Two things the direct port needed, discovered by actually inspecting
+    the profiles on real scans rather than trusting the math on paper:
+    1. The whole-image profile is dominated by the plate's own bright
+       outer frame/border, which is sharper and taller than any well and
+       eats peak-picker "slots" that should go to well rows/columns.
+       Cropping to the plate's already-known interior extent (from the
+       candidate centers, `u`/`v`) before profiling fixes this.
+    2. Even then, this doesn't always produce a clean uniform-pitch grid
+       on every scan (illumination isn't perfectly even) -- so the result
+       is rejected (return None) unless every consecutive peak gap is
+       within 1.8x of every other, and the caller falls back to candidate
+       clustering when that happens. Verified against 4 real scans: 2
+       passed with clean uniform spacing, 2 were correctly rejected
+       rather than silently returning a bad grid.
+
+    Returns (row_positions, col_positions) as (v, u) offsets from `mean`
+    -- the same coordinate system build_layout_from_barcode_cluster's
+    candidate-based u/v values use -- or None if a full, uniformly-spaced
+    grid of peaks could not be found.
+    """
+    import cv2
+    import numpy as np
+
+    h, w = image_np.shape[:2]
+    mean = np.asarray(mean, dtype=np.float64)
+    main_axis = np.asarray(main_axis, dtype=np.float64)
+    secondary_axis = np.asarray(secondary_axis, dtype=np.float64)
+
+    # Build the affine transform directly from main_axis/secondary_axis so
+    # the warped image's x-axis is exactly `u` and y-axis is exactly `v`
+    # -- rather than deriving a rotation angle separately and risking a
+    # sign/orientation mismatch with the axes the caller already computed.
+    # `mean` is a fixed point of this transform (output == input there).
+    basis = np.array([main_axis, secondary_axis], dtype=np.float64)
+    translation = mean - basis @ mean
+    warp_matrix = np.hstack(
+        [basis, translation.reshape(2, 1)]).astype(np.float32)
+    warped = cv2.warpAffine(image_np, warp_matrix, (w, h), borderValue=0)
+
+    # Crop to the plate's known interior (from the candidate spread),
+    # excluding the bright outer frame that otherwise dominates the
+    # profile. Margin is generous on purpose -- too tight risks clipping
+    # real edge wells, and 10-30px all produced identical clean results
+    # in testing on a ~1100x799 detection image.
+    margin = 20
+    u_lo = max(0, int(mean[0] + u.min() - margin))
+    v_lo = max(0, int(mean[1] + v.min() - margin))
+    u_hi = min(w, int(mean[0] + u.max() + margin))
+    v_hi = min(h, int(mean[1] + v.max() + margin))
+    cropped = warped[v_lo:v_hi, u_lo:u_hi]
+    ch, cw = cropped.shape[:2]
+    if ch < rows * 4 or cw < cols * 4:
+        return None
+
+    blurred = cv2.GaussianBlur(cropped.astype(np.float64), (31, 31), 0)
+    col_profile = blurred.sum(axis=0)
+    row_profile = blurred.sum(axis=1)
+
+    col_min_distance = max(1, int(cw / cols * 0.6))
+    row_min_distance = max(1, int(ch / rows * 0.6))
+
+    col_peaks = find_profile_peaks(col_profile, cols, col_min_distance)
+    row_peaks = find_profile_peaks(row_profile, rows, row_min_distance)
+
+    if len(col_peaks) != cols or len(row_peaks) != rows:
+        return None
+
+    col_diffs = np.diff(col_peaks)
+    row_diffs = np.diff(row_peaks)
+    if min(col_diffs) <= 0 or min(row_diffs) <= 0:
+        return None
+    if max(col_diffs) / min(col_diffs) > 1.8:
+        return None
+    if max(row_diffs) / min(row_diffs) > 1.8:
+        return None
+
+    col_positions = [float(p + u_lo) - float(mean[0]) for p in col_peaks]
+    row_positions = [float(p + v_lo) - float(mean[1]) for p in row_peaks]
+
+    return row_positions, col_positions
 
 
 def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index=0):
@@ -2907,22 +3443,62 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
     median_side = max(18, float(np.median(sides)))
     crop_side = int(median_side * 1.28)
 
+    # A candidate significantly larger than the typical detected barcode is
+    # usually two adjacent barcodes merged into one contour during global
+    # candidate detection, not one real barcode -- its center sits at the
+    # midpoint between two different wells, not at either well's true
+    # position. Letting a cell snap to one drags that cell's position
+    # toward its neighbor's territory (confirmed against a real scan: a
+    # 44px-wide merged blob among ~17px neighbors pulled one well's
+    # snapped center to within 12px of the next well over, well inside
+    # that well's own crop, causing both to decode the same barcode).
+    # Exclude oversized candidates from snap-eligibility entirely so an
+    # affected cell falls through to its extrapolated position instead,
+    # which the plate's own uniform pitch (verified above) places
+    # correctly.
+    oversized_candidates = {
+        idx for idx, candidate in enumerate(cluster)
+        if max(candidate['rect'][2], candidate['rect'][3]) > median_side * 1.8
+    }
+
     max_h, max_w = image_np.shape
 
     layout = {}
-    row_groups = np.array_split(np.argsort(v), rows)
-    col_groups = np.array_split(np.argsort(u), cols)
 
-    row_positions = [
-        float(np.median(v[indices]))
-        for indices in row_groups
-        if len(indices)
-    ]
-    col_positions = [
-        float(np.median(u[indices]))
-        for indices in col_groups
-        if len(indices)
-    ]
+    # Prefer locating the grid via row/column brightness projections (see
+    # estimate_grid_positions_from_brightness) over grouping candidate
+    # detections by sorted position -- the latter is what every grid-
+    # layout bug fixed this session traced back to, since it depends on
+    # each of the 96 barcodes being individually and correctly detected.
+    # The projection approach can't have that failure mode. It only
+    # replaces the candidate-grouping result when it produces a full,
+    # uniformly-spaced set of peaks (verified against real scans this
+    # isn't always -- it correctly declines rather than guess when it
+    # can't confirm a clean grid), so this can only add robustness, never
+    # remove it.
+    projection_positions = estimate_grid_positions_from_brightness(
+        image_np, mean, main_axis, secondary_axis, u, v, rows, cols)
+
+    if projection_positions is not None:
+        row_positions, col_positions = projection_positions
+        print(
+            f'[DEBUG] Plate {plate_index + 1}: grid located via '
+            f'brightness projection'
+        )
+    else:
+        row_groups = np.array_split(np.argsort(v), rows)
+        col_groups = np.array_split(np.argsort(u), cols)
+
+        row_positions = [
+            float(np.median(v[indices]))
+            for indices in row_groups
+            if len(indices)
+        ]
+        col_positions = [
+            float(np.median(u[indices]))
+            for indices in col_groups
+            if len(indices)
+        ]
 
     if len(row_positions) != rows or len(col_positions) != cols:
         print(
@@ -2930,6 +3506,20 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
             f'could not estimate full {rows}x{cols} grid'
         )
         return None
+
+    # SBS microplates have a fixed, uniform center-to-center well spacing
+    # (9mm on this format), so every column-to-column and row-to-row step
+    # should be equal. The equal-COUNT grouping above (splitting candidates
+    # into `cols`/`rows` chunks by sorted order) can shift a boundary and
+    # compress one step far below the rest when a well's barcode wasn't
+    # detected -- confirmed against a real scan where a missing candidate
+    # compressed one column gap to about a third of the plate's actual
+    # pitch, landing two wells' predicted centers on top of each other and
+    # causing both to decode the same neighboring barcode. Repair any such
+    # compressed step using the plate's own measured (uniform) pitch
+    # before it reaches per-cell placement.
+    row_positions = repair_uniform_positions(row_positions)
+    col_positions = repair_uniform_positions(col_positions)
 
     assigned_candidates = set()
     snap_distances = []
@@ -2944,42 +3534,97 @@ def build_layout_from_barcode_cluster(cluster, image_np, rows, cols, plate_index
         expected_col_spacing * 0.42 if expected_col_spacing else 0,
         expected_row_spacing * 0.42 if expected_row_spacing else 0,
     )
+    # A cell with no matching detected candidate gets a purely extrapolated
+    # rect (see the `else` branch below). Unlike the snapped branch, that
+    # rect has nothing tying its size to reality, so if the global
+    # crop_side estimate runs a bit large for this particular region, an
+    # extrapolated cell can grow large enough to swallow a neighboring
+    # well's entire crop -- confirmed against a real scan where this
+    # produced a 188px fallback cell next to a normal 73px neighbor,
+    # causing both wells to decode the same barcode and get rejected as
+    # duplicates. Cap an extrapolated cell's side at the local grid pitch
+    # so it can never reach past its own cell into a neighbor's.
+    max_unsnapped_side = min(
+        crop_side,
+        expected_col_spacing * 0.92 if expected_col_spacing else crop_side,
+        expected_row_spacing * 0.92 if expected_row_spacing else crop_side,
+    )
+
+    predicted_positions = {}
+    for row_idx, row_v in enumerate(row_positions):
+        for col_idx, col_u in enumerate(col_positions):
+            predicted_positions[(row_idx, col_idx)] = (
+                mean + col_u * main_axis + row_v * secondary_axis
+            )
+
+    # Assign candidates to cells by GLOBAL best fit, not by raster order.
+    # The previous approach let each cell grab its own nearest *unclaimed*
+    # candidate as it was visited in row-major order -- so when an earlier
+    # cell's true candidate was missing, it could greedily settle for a
+    # mediocre-but-in-range candidate that actually belonged to a cell
+    # visited later, starving that later cell of its own good match
+    # (confirmed against a real scan: a candidate only 3.2px from one
+    # cell's predicted position was stolen by an earlier cell 30px away,
+    # because the earlier cell happened to be processed first). Building
+    # every valid (cell, candidate) pairing up front and assigning in order
+    # of increasing distance means a near-perfect match is always claimed
+    # before a mediocre one gets the chance to take it.
+    candidate_pairs = []
+    for cell_key, predicted in predicted_positions.items():
+        for candidate_idx, candidate_center in enumerate(centers):
+            if candidate_idx in oversized_candidates:
+                continue
+            distance = float(np.linalg.norm(candidate_center - predicted))
+            if distance <= max_snap_distance:
+                candidate_pairs.append((distance, cell_key, candidate_idx))
+
+    candidate_pairs.sort(key=lambda item: item[0])
+
+    cell_assignments = {}
+    for distance, cell_key, candidate_idx in candidate_pairs:
+        if cell_key in cell_assignments:
+            continue
+        if candidate_idx in assigned_candidates:
+            continue
+        cell_assignments[cell_key] = (candidate_idx, distance)
+        assigned_candidates.add(candidate_idx)
 
     for row_idx, row_v in enumerate(row_positions):
         for col_idx, col_u in enumerate(col_positions):
-            predicted = mean + col_u * main_axis + row_v * secondary_axis
+            cell_key = (row_idx, col_idx)
+            predicted = predicted_positions[cell_key]
+            assignment = cell_assignments.get(cell_key)
 
-            nearest_idx = None
-            nearest_distance = None
-
-            for candidate_idx, candidate_center in enumerate(centers):
-                if candidate_idx in assigned_candidates:
-                    continue
-
-                distance = float(np.linalg.norm(candidate_center - predicted))
-                if nearest_distance is None or distance < nearest_distance:
-                    nearest_idx = candidate_idx
-                    nearest_distance = distance
-
-            if (nearest_idx is not None
-                    and nearest_distance is not None
-                    and nearest_distance <= max_snap_distance):
-                assigned_candidates.add(nearest_idx)
+            if assignment is not None:
+                nearest_idx, nearest_distance = assignment
                 snap_distances.append(nearest_distance)
                 cx, cy = centers[nearest_idx]
                 rx, ry, rw, rh = cluster[nearest_idx]['rect']
                 snapped_side = max(crop_side, int(max(rw, rh) * 1.35))
-                side = min(snapped_side, int(max_snap_distance * 1.55))
+                # A candidate's own rect can be anomalously large -- e.g.
+                # two adjacent barcodes merged into one bounding box during
+                # global detection -- and max_snap_distance scales off the
+                # same median_side estimate, so its 1.55x cap alone doesn't
+                # reliably stop that from producing an oversized cell.
+                # Never let a snapped cell exceed the local grid pitch
+                # either, for the same reason as the unsnapped cap above:
+                # a cell that size will overlap its neighbor regardless of
+                # why it got that size.
+                side = min(
+                    snapped_side,
+                    int(max_snap_distance * 1.55),
+                    int(max_unsnapped_side),
+                )
             else:
                 cx, cy = predicted
-                side = crop_side
+                side = max_unsnapped_side
 
             x1 = int(cx - side / 2)
             y1 = int(cy - side / 2)
             x2 = int(cx + side / 2)
             y2 = int(cy + side / 2)
 
-            layout[(row_idx, col_idx)] = clamp_rect(
+            layout[cell_key] = clamp_rect(
                 x1,
                 y1,
                 x2,
@@ -3223,11 +3868,26 @@ def reject_duplicate_barcodes(results):
     return rejected
 
 
-def save_failed_well_diagnostics(crops, plate_id, position, diagnostics):
-    """Persist source crops and decoder metadata for a failed well."""
+def save_failed_well_diagnostics(
+        crops, plate_id, position, diagnostics, failed_crop_directory=None):
+    """
+    Persist source crops and decoder metadata for a failed well.
+
+    failed_crop_directory is passed explicitly rather than read from
+    scan_state: when this runs inside a process-pool worker (see
+    decode_well_from_crops), the worker is a separate OS process with its
+    own copy of scan_state, which never sees the main process's mutations
+    to it -- reading scan_state here would silently produce no
+    diagnostics at all in that context. Falls back to scan_state only for
+    the single-process path (decode_plate_well, direct calls in tests).
+    """
     import cv2
 
-    root = scan_state.get('failedCropDirectory')
+    root = (
+        failed_crop_directory
+        if failed_crop_directory is not None
+        else scan_state.get('failedCropDirectory')
+    )
     if not root:
         return None
 
@@ -3261,14 +3921,61 @@ def save_failed_well_diagnostics(crops, plate_id, position, diagnostics):
     return well_dir
 
 
-def decode_plate_well(image_for_plate, layout, fallback_contour,
-                      rows, cols, row_labels, plate_id, plate_index,
-                      row_idx, col_idx, predecoded_layout=None):
-    position = f"{row_labels[row_idx]}{col_idx + 1}"
+def prepare_well_crops(image_for_plate, layout, fallback_contour,
+                       rows, cols, row_idx, col_idx):
+    """
+    Extract one well's candidate crop images from the full plate image.
 
+    This is deliberately separated from decode_well_from_crops so it can
+    run in the MAIN process, before decode work is handed to a process
+    pool: worker processes then only ever receive the small per-well
+    crops they actually need, never the full plate image (which would
+    otherwise get pickled and sent over IPC once per well -- for a
+    ~35MB raw scan and 96 wells, that's over 3GB of redundant transfer
+    for a single scan). Cropping itself is cheap (numpy slicing of a
+    small region), so doing it up front in the main process costs little.
+
+    Returns (fast_crop, crops) -- either may be None/empty.
+    """
+    fast_crop = None
+    if not fallback_contour:
+        fast_crop = crop_fast_grid_rect(
+            image_for_plate, layout, row_idx, col_idx, rows, cols)
+
+    if fallback_contour:
+        crops = crop_well_variants(
+            image_for_plate, row_idx, col_idx, rows, cols, layout)
+    else:
+        if (row_idx, col_idx) not in layout:
+            crops = None
+        else:
+            crops = crop_barcode_variants_from_layout(
+                image_for_plate, row_idx, col_idx, rows, cols, layout)
+
+    return fast_crop, crops
+
+
+def decode_well_from_crops(fast_crop, crops, plate_id, plate_index,
+                           position, row_idx, col_idx,
+                           failed_crop_directory=None):
+    """
+    Decode a well from crops already extracted by prepare_well_crops.
+
+    Safe to run in a process-pool worker: takes only small, already-
+    cropped images (not the full plate image or layout) and an explicit
+    failed_crop_directory (not scan_state -- see save_failed_well_diagnostics
+    for why that matters across process boundaries).
+    """
     try:
-        if predecoded_layout and (row_idx, col_idx) in predecoded_layout:
-            barcode = predecoded_layout[(row_idx, col_idx)]
+        if crops is None:
+            raise Exception('No barcode crop mapped for this well')
+
+        if fast_crop is not None:
+            barcode = decode_well(
+                fast_crop,
+                label=f'{plate_id} {position} fast-grid',
+                max_attempts=DECODE_FAST_GRID_MAX_ATTEMPTS,
+            )
             if barcode:
                 return {
                     'plateId': plate_id,
@@ -3280,31 +3987,8 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
                     'barcode': barcode,
                     'sampleName': f'Sample {barcode}',
                     'sampleType': 'Unknown',
-                    'decodeSource': 'whole-plate',
+                    'decodeSource': 'fast-grid-crop',
                 }
-
-        if fallback_contour:
-            crops = crop_well_variants(
-                image_for_plate,
-                row_idx,
-                col_idx,
-                rows,
-                cols,
-                layout
-            )
-
-        else:
-            if (row_idx, col_idx) not in layout:
-                raise Exception('No barcode crop mapped for this well')
-
-            crops = crop_barcode_variants_from_layout(
-                image_for_plate,
-                row_idx,
-                col_idx,
-                rows,
-                cols,
-                layout
-            )
 
         diagnostics = {}
         barcode = decode_crop_variants(
@@ -3332,6 +4016,7 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
             plate_id,
             position,
             diagnostics,
+            failed_crop_directory=failed_crop_directory,
         )
         return {
             'plateId': plate_id,
@@ -3365,6 +4050,44 @@ def decode_plate_well(image_for_plate, layout, fallback_contour,
             'decodeIssue': 'decode-exception',
             'decodeDiagnostics': {'exception': str(e)},
         }
+
+
+def decode_plate_well(image_for_plate, layout, fallback_contour,
+                      rows, cols, row_labels, plate_id, plate_index,
+                      row_idx, col_idx, predecoded_layout=None):
+    """
+    Single-process convenience wrapper around prepare_well_crops +
+    decode_well_from_crops -- crops and decodes in one call, in whichever
+    process/thread calls it. Used directly wherever process-pool
+    submission isn't in play (tests, and any single-well ad hoc call);
+    run_scan's live scan path calls the two split functions itself (see
+    prepare_well_crops docstring for why).
+    """
+    position = f"{row_labels[row_idx]}{col_idx + 1}"
+
+    if predecoded_layout and (row_idx, col_idx) in predecoded_layout:
+        barcode = predecoded_layout[(row_idx, col_idx)]
+        if barcode:
+            return {
+                'plateId': plate_id,
+                'plateIndex': plate_index,
+                'position': position,
+                'row': row_idx,
+                'col': col_idx,
+                'status': 'success',
+                'barcode': barcode,
+                'sampleName': f'Sample {barcode}',
+                'sampleType': 'Unknown',
+                'decodeSource': 'whole-plate',
+            }
+
+    fast_crop, crops = prepare_well_crops(
+        image_for_plate, layout, fallback_contour, rows, cols,
+        row_idx, col_idx)
+
+    return decode_well_from_crops(
+        fast_crop, crops, plate_id, plate_index, position, row_idx,
+        col_idx, failed_crop_directory=scan_state.get('failedCropDirectory'))
 
 
 def run_scan(rows, cols, row_labels, scanner_name=''):
@@ -3575,7 +4298,8 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                             )
                             plate_crop_preview = preview_source[py1:py2, px1:px2]
                             if plate_crop_preview.size:
-                                cv2.imwrite(preview_image_path, plate_crop_preview)
+                                cv2.imwrite(preview_image_path,
+                                            plate_crop_preview)
                                 scan_state['imagePath'] = preview_image_path
                                 scan_state['imageReady'] = True
                                 scan_state['imageUpdatedAt'] = time.time()
@@ -3634,7 +4358,7 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
 
             print(
                 f'[DEBUG] Decoding {total_to_decode} wells with '
-                f'{decode_workers} worker threads'
+                f'{decode_workers} worker processes'
             )
 
             scan_state['message'] = (
@@ -3642,7 +4366,23 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                 f'{decode_workers} workers...'
             )
 
-            with ThreadPoolExecutor(max_workers=decode_workers) as executor:
+            # failed_crop_directory is read here, in the main process,
+            # and passed explicitly to each worker -- see
+            # save_failed_well_diagnostics for why reading scan_state
+            # directly inside a worker process wouldn't see it.
+            failed_crop_directory = scan_state.get('failedCropDirectory')
+
+            # Process pool, not threads: decode work is CPU-bound Python
+            # (variant generation, OpenCV preprocessing) as well as
+            # native calls, and giving each well's decode genuinely
+            # isolated CPU access (no GIL contention with 7 sibling
+            # workers) removes a source of the wall-clock/real-progress
+            # mismatch the attempt-count budgets above were built to
+            # tolerate -- the two changes address the same root problem
+            # from different ends. Cropping happens here in the main
+            # process (see prepare_well_crops) so only small per-well
+            # images cross the process boundary, not the full plate scan.
+            with ProcessPoolExecutor(max_workers=decode_workers) as executor:
                 for plate_counter, plate in enumerate(plate_layouts):
                     plate_index = plate.get('plateIndex', plate_counter)
                     plate_id = f'Plate_{plate_index + 1}'
@@ -3663,19 +4403,48 @@ def run_scan(rows, cols, row_labels, scanner_name=''):
                                 f"{row_labels[row_idx]}{col_idx + 1}"
                             )
 
+                            if (predecoded_layout
+                                    and (row_idx, col_idx)
+                                    in predecoded_layout):
+                                barcode = predecoded_layout[
+                                    (row_idx, col_idx)]
+                                if barcode:
+                                    # Resolve locally instead of
+                                    # executor.submit: a lambda/closure
+                                    # isn't picklable, which
+                                    # ProcessPoolExecutor requires for
+                                    # anything it's asked to run.
+                                    future = Future()
+                                    future.set_result({
+                                        'plateId': plate_id,
+                                        'plateIndex': plate_index,
+                                        'position': position,
+                                        'row': row_idx,
+                                        'col': col_idx,
+                                        'status': 'success',
+                                        'barcode': barcode,
+                                        'sampleName': f'Sample {barcode}',
+                                        'sampleType': 'Unknown',
+                                        'decodeSource': 'whole-plate',
+                                    })
+                                    future_to_position[future] = (
+                                        plate_id, position)
+                                    continue
+
+                            fast_crop, crops = prepare_well_crops(
+                                image_for_plate, layout, fallback_contour,
+                                rows, cols, row_idx, col_idx)
+
                             future = executor.submit(
-                                decode_plate_well,
-                                image_for_plate,
-                                layout,
-                                fallback_contour,
-                                rows,
-                                cols,
-                                row_labels,
+                                decode_well_from_crops,
+                                fast_crop,
+                                crops,
                                 plate_id,
                                 plate_index,
+                                position,
                                 row_idx,
                                 col_idx,
-                                predecoded_layout
+                                failed_crop_directory,
                             )
                             future_to_position[future] = (
                                 plate_id,
@@ -4164,11 +4933,13 @@ def capture_image(scanner_name, rows=8, cols=12):
         if result:
             return result
     if driver == 'ICA' and device_name and is_macos():
-        result = capture_with_driver(scanner_ica.capture_image_ica, device_name)
+        result = capture_with_driver(
+            scanner_ica.capture_image_ica, device_name)
         if result:
             return result
     if driver == 'SANE' and device_name and (is_macos() or is_linux()):
-        result = capture_with_driver(scanner_sane.capture_image_sane, device_name)
+        result = capture_with_driver(
+            scanner_sane.capture_image_sane, device_name)
         if result:
             return result
 
@@ -4191,7 +4962,8 @@ def capture_image(scanner_name, rows=8, cols=12):
 
     if is_macos():
         try:
-            result = capture_with_driver(scanner_ica.capture_image_ica, scanner_name)
+            result = capture_with_driver(
+                scanner_ica.capture_image_ica, scanner_name)
             if result:
                 return result
         except Exception as exc:
@@ -4199,7 +4971,8 @@ def capture_image(scanner_name, rows=8, cols=12):
 
     if is_macos() or is_linux():
         try:
-            result = capture_with_driver(scanner_sane.capture_image_sane, scanner_name)
+            result = capture_with_driver(
+                scanner_sane.capture_image_sane, scanner_name)
             if result:
                 return result
         except Exception as exc:
@@ -4626,4 +5399,11 @@ def serve_frontend(path):
 
 
 if __name__ == '__main__':
+    # Required for multiprocessing (decode worker process pool -- see
+    # run_scan) to work correctly in a PyInstaller-frozen executable on
+    # Windows. Must be the first thing called under this guard, per the
+    # multiprocessing docs -- without it, each spawned worker process can
+    # re-run the whole frozen app's startup and spawn its own workers
+    # recursively instead of running as a plain worker.
+    multiprocessing.freeze_support()
     app.run(host='127.0.0.1', port=5000, debug=False)

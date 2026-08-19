@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Captured images and raw data (generated at runtime)
+captures/
+frame_raw.bin
+*.bin
+
+# Editor / OS
+.theia/
+.history/
+Flatbed-Scanner/
